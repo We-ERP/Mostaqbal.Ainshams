@@ -2,7 +2,8 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0044CC">
 <title>مستقبل وطن | إدارة الأعضاء</title>
 <link rel="icon" href="logo.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -12,34 +13,46 @@
 </head>
 <body>
 
-<div id="boot">جارٍ التحميل...</div>
+<div id="boot" class="boot">
+  <img src="logo.png" alt="">
+  <span>جارٍ التحميل...</span>
+</div>
 
 <!-- شاشة تسجيل الدخول -->
-<section id="login" class="login hidden">
+<section id="login" class="login" hidden>
   <form id="loginForm" class="lcard" autocomplete="on">
-    <img src="logo.png" alt="" onerror="this.style.display='none'">
+    <div class="logo-chip big">
+      <img src="logo.png" alt="" onerror="this.parentElement.hidden=true">
+    </div>
     <h2>مستقبل وطن</h2>
     <p>نظام إدارة بيانات الأعضاء</p>
-    <input id="lu" placeholder="اسم المستخدم" autocomplete="username" required>
-    <input id="lp" type="password" placeholder="كلمة المرور" autocomplete="current-password" required>
+    <label>اسم المستخدم<input id="lu" autocomplete="username" required></label>
+    <label>كلمة المرور<input id="lp" type="password" autocomplete="current-password" required></label>
     <button class="btn block" type="submit">تسجيل الدخول</button>
   </form>
 </section>
 
-<!-- التطبيق الرئيسي -->
-<main id="app" class="wrap hidden">
+<!-- التطبيق -->
+<main id="app" class="wrap" hidden>
   <header class="top">
     <div class="brand">
-      <img src="logo.png" alt="" onerror="this.style.visibility='hidden'">
-      <div><h1>مستقبل وطن</h1><small>نظام إدارة الأعضاء</small></div>
+      <div class="logo-chip">
+        <img src="logo.png" alt="" onerror="this.parentElement.hidden=true">
+      </div>
+      <div>
+        <h1>مستقبل وطن</h1>
+        <small>نظام إدارة الأعضاء</small>
+      </div>
     </div>
     <span class="role" id="roleBadge"></span>
     <span class="sync" id="sync">...</span>
-    <button class="btn sec sm" data-act="logout">تسجيل الخروج</button>
+    <button class="btn sec sm" data-act="logout">خروج</button>
   </header>
 
   <div class="toolbar">
-    <div class="search"><input id="q" placeholder="ابحث بالاسم أو الرقم القومي..." autocomplete="off"></div>
+    <div class="search">
+      <input id="q" type="search" placeholder="ابحث بالاسم أو الرقم القومي أو رقم العضوية" autocomplete="off">
+    </div>
     <div class="tools" id="tools"></div>
   </div>
 
@@ -48,8 +61,8 @@
   <section id="userView"></section>
 </main>
 
-<div id="modal" class="overlay hidden"></div>
-<div id="lightbox" class="overlay hidden" onclick="this.classList.add('hidden')"></div>
+<div id="modal" class="overlay" hidden></div>
+<div id="lightbox" class="overlay lightbox" hidden></div>
 <div id="toast" class="toast"></div>
 <div id="print-area"></div>
 

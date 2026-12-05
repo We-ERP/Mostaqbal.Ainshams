@@ -1,36 +1,40 @@
 /* ==================================================================
-   مستقبل وطن | منطق النظام
+   مستقبل وطن | منطق النظام - v3
    ================================================================== */
 
 /* ==================================================================
-   ⚙️ إعدادات عامة - عدّل هنا فقط
+   ⚙️ الإعدادات - عدّل هنا فقط
    ================================================================== */
 
-// 🔐 مفتاح التشفير (يُستخدم لتشفير كل البيانات قبل حفظها محلياً أو إرسالها للشيت)
-// ⚠️ ملاحظة: أي مفتاح داخل ملفات الموقع يكون ظاهراً لمن يفتح الكود المصدري.
+// 🔐 مفتاح تشفير البيانات (كل خلية في الشيت بتتشفر بيه)
 const SECRET_ENCRYPTION_KEY = 'Hakkona_Mattata_Kolo_fI_B@tno';
 
-// 🌐 رابط Google Apps Script (الـ API)
+// 🧂 Salt لهاش كلمات السر - لازم يطابق PASS_SALT في Apps Script
+const PASS_SALT = 'MW-2026';
+
+// 🌐 رابط Google Apps Script
 const API_URL = 'https://script.google.com/macros/s/AKfycbxfaAF0VJ0PHZj0NfQvKtI7k_U9Sm-wVcQiuYwrD9e6Knli4dRHDlb0uhgo-MW0fEhc/exec';
 
-// 🗄️ مفتاح الكاش المحلي في المتصفح
-const STORE_KEY = 'mv_members_v1';
+// 🗄️ مفتاح الكاش المحلي (للعمل بدون اتصال)
+const STORE_KEY = 'mw_cache_v3';
 
-// 🏛️ قائمة الشياخات / الأمانات - عدّل الأسماء هنا حسب الواقع
-const SHIAKHAT = ['شياخة الأول', 'شياخة الثاني', 'شياخة الثالث', 'أمانة المركز', 'أمانة الشباب'];
-
-// 👥 حسابات الدخول الافتراضية - غيّر كلمات المرور قبل النشر
-const USERS = [
-  { username: 'admin', password: 'Admin@2026', role: 'admin', name: 'المسؤول' },
-  { username: 'user',  password: 'User@2026',  role: 'user',  name: 'مدخل البيانات' }
-];
+// 🏛️ قائمة احتياطية للشياخات (القائمة الفعلية بتيجي من شيت "الإعدادات")
+const DEFAULT_SHIAKHAT = ['شياخة الأول', 'شياخة الثاني', 'شياخة الثالث', 'أمانة المركز', 'أمانة الشباب'];
 
 const GOVS = ['القاهرة','الجيزة','الإسكندرية','الدقهلية','البحر الأحمر','البحيرة','الفيوم','الغربية','الإسماعيلية','المنوفية','المنيا','القليوبية','الوادي الجديد','السويس','أسوان','أسيوط','بني سويف','بورسعيد','دمياط','الشرقية','جنوب سيناء','كفر الشيخ','مطروح','الأقصر','قنا','شمال سيناء','سوهاج'];
 
+// الحقول النصية للعضو (كلها مشفرة ما عدا id)
+const FIELDS = ['membershipNo','name','nid','birth','gov','phone','qualification','party','shiakha','union','club','createdAt','updatedAt','createdBy','updatedBy'];
+// المستندات المصورة
+const DOC_TYPES = ['photo', 'idFront', 'idBack', 'partyCard'];
+const DOC_LABELS = { photo: 'الصورة الشخصية', idFront: 'البطاقة - الوجه', idBack: 'البطاقة - الظهر', partyCard: 'كارنيه الحزب - الوجه' };
+const DOC_CHUNK = 24000;   // حجم كل قطعة صورة قبل التشفير (حد الخلية 50,000 حرف)
+const LOG_LIMIT = 500;
+
 /* ==================================================================
-   🧩 حالة التطبيق
+   🧩 الحالة
    ================================================================== */
-let db = { members: [], logs: [] };
+let db = { members: [], users: [], shiakhat: DEFAULT_SHIAKHAT, logs: [] };
 let session = null;
 let activeShk = '';
 let editingId = null;
@@ -40,10 +44,10 @@ let draft = {};
    🛠️ أدوات مساعدة
    ================================================================== */
 const $ = s => document.querySelector(s);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const isAdmin = () => session?.role === 'admin';
-const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() + Math.random().toString(16).slice(2));
-const toLatin = s => String(s ?? '').replace(/[\u0660-\u0669]/g, d => d.charCodeAt(0) - 1632);
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const toLatin = s => String(s ?? '').replace(/[\u0660-\u0669]/g, d => String(d.charCodeAt(0) - 1632));
 const val = v => (v && String(v).trim()) ? String(v).trim() : 'لا';
 
 function toast(msg, ok = true) {
@@ -51,7 +55,7 @@ function toast(msg, ok = true) {
   t.textContent = msg;
   t.className = 'toast on ' + (ok ? '' : 'err');
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => t.classList.remove('on'), 2600);
+  toast.t = setTimeout(() => t.classList.remove('on'), 2800);
 }
 
 function setSync(s) {
@@ -62,7 +66,7 @@ function setSync(s) {
 }
 
 /* ==================================================================
-   🔐 التشفير (AES-GCM عبر Web Crypto API)
+   🔐 التشفير (AES-GCM + PBKDF2) - كل قيمة لها IV عشوائي خاص بيها
    ================================================================== */
 const te = new TextEncoder(), td = new TextDecoder();
 let cryptoKey = null;
@@ -80,20 +84,34 @@ async function getKey() {
   return cryptoKey;
 }
 
-async function encrypt(obj) {
+async function encText(s) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await getKey(), te.encode(JSON.stringify(obj)));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await getKey(), te.encode(String(s ?? '')));
   return b64(iv) + '.' + b64(new Uint8Array(ct));
 }
 
-async function decrypt(str) {
-  const [iv, data] = String(str).split('.');
+async function decText(s) {
+  if (!s) return '';
+  const [iv, data] = String(s).split('.');
   const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await getKey(), unb64(data));
-  return JSON.parse(td.decode(pt));
+  return td.decode(pt);
+}
+
+async function safeDec(s) {
+  try { return await decText(s); } catch (e) { return ''; }
+}
+
+// تشفير كامل للكائن (للكاش المحلي والنسخ الاحتياطي)
+async function encrypt(obj) { return encText(JSON.stringify(obj)); }
+async function decrypt(str) { return JSON.parse(await decText(str)); }
+
+async function sha256Hex(s) {
+  const buf = await crypto.subtle.digest('SHA-256', te.encode(s));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 /* ==================================================================
-   🖼️ ضغط الصور وتحويلها إلى Base64
+   🖼️ ضغط الصور
    ================================================================== */
 function compressImage(file, maxW = 800, quality = 0.65) {
   return new Promise((resolve, reject) => {
@@ -117,46 +135,141 @@ function compressImage(file, maxW = 800, quality = 0.65) {
 }
 
 /* ==================================================================
-   💾 التخزين والمزامنة مع الـ API
-   ------------------------------------------------------------------
-   عقد الـ API المتوقع (Google Apps Script):
-   GET  ?action=list  → { records: [ { id, payload } ] }
-        (id = '__audit__' لسجل المراقبة، والباقي أعضاء)
-   POST (text/plain, JSON body):
-        { action: 'upsert', id, payload }   → حفظ/تعديل
-        { action: 'delete', id }            → حذف
-   الـ payload دائماً نص مشفر (AES-GCM).
+   🌐 الاتصال بالشيت
+   ================================================================== */
+async function callApi(body) {
+  const res = await fetch(API_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(body)
+  });
+  const j = await res.json();
+  if (!j.ok) throw new Error(j.error || 'api');
+  return j;
+}
+
+async function remote(body) {
+  try {
+    await callApi(body);
+    setSync('متصل');
+    return true;
+  } catch (e) {
+    setSync('بدون اتصال');
+    return false;
+  }
+}
+
+// تحويل العضو لصف مشفر (كل خلية مشفرة)
+async function encodeMember(m) {
+  const row = { id: m.id };
+  for (const f of FIELDS) row[f] = await encText(m[f]);
+  return row;
+}
+
+async function decodeMember(r) {
+  const m = { id: String(r.id) };
+  for (const f of FIELDS) m[f] = await safeDec(r[f]);
+  return m;
+}
+
+// تقسيم الصور لقطع مشفرة
+async function encodeDocs(m) {
+  const rows = [];
+  for (const t of DOC_TYPES) {
+    const s = m[t] || '';
+    for (let i = 0, k = 0; i < s.length; i += DOC_CHUNK, k++) {
+      rows.push({ memberId: m.id, docType: t, index: k, data: await encText(s.slice(i, i + DOC_CHUNK)) });
+    }
+  }
+  return rows;
+}
+
+async function saveMemberRemote(m) {
+  const row = await encodeMember(m);
+  const ok = await remote({ action: 'saveMember', id: m.id, sheet: m.shiakha || 'غير محدد', row });
+  if (!ok) return false;
+  const docs = await encodeDocs(m);
+  return remote({ action: 'saveDocs', memberId: m.id, rows: docs });
+}
+
+async function deleteMemberRemote(id) {
+  return remote({ action: 'deleteMember', id });
+}
+
+// تحميل كل البيانات وفك تشفيرها
+async function loadRemote() {
+  const res = await fetch(API_URL + '?action=all');
+  const j = await res.json();
+  if (!j.ok) throw new Error(j.error || 'api');
+
+  const groups = {};
+  for (const d of j.docs || []) {
+    const g = groups[d.memberId] || (groups[d.memberId] = {});
+    (g[d.docType] || (g[d.docType] = [])).push(d);
+  }
+
+  const members = await Promise.all((j.members || []).map(decodeMember));
+  for (const m of members) {
+    const g = groups[m.id] || {};
+    for (const t of DOC_TYPES) {
+      const parts = (g[t] || []).slice().sort((a, b) => Number(a.index) - Number(b.index));
+      const chunks = await Promise.all(parts.map(p => safeDec(p.data)));
+      m[t] = chunks.join('');
+    }
+  }
+
+  const users = (j.users || []).map(u => ({
+    username: String(u.username),
+    hash: String(u.passwordHash),
+    role: String(u.role),
+    name: String(u.name),
+    active: String(u.active).toUpperCase() !== 'FALSE'
+  }));
+
+  const shiakhat = (j.settings || []).map(String).filter(Boolean);
+
+  const logs = await Promise.all((j.audit || []).map(async r => ({
+    id: String(r.id),
+    at: await safeDec(r.at),
+    user: await safeDec(r.user),
+    role: await safeDec(r.role),
+    action: await safeDec(r.action),
+    detail: await safeDec(r.detail)
+  })));
+
+  return {
+    members,
+    users,
+    shiakhat: shiakhat.length ? shiakhat : DEFAULT_SHIAKHAT,
+    logs: logs.reverse().slice(0, LOG_LIMIT)
+  };
+}
+
+/* ==================================================================
+   💾 الكاش المحلي
    ================================================================== */
 async function persistLocal() {
   try {
     localStorage.setItem(STORE_KEY, await encrypt(db));
   } catch (e) {
-    toast('مساحة التخزين المحلي ممتلئة، تأكد من المزامنة أو عمل نسخة احتياطية', false);
+    toast('المساحة المحلية ممتلئة - البيانات محفوظة في الشيت', false);
   }
 }
 
 async function loadData() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (raw) db = await decrypt(raw);
-  } catch (e) {
-    db = { members: [], logs: [] };
-  }
-  db.members = db.members || [];
-  db.logs = db.logs || [];
+    if (raw) db = { ...db, ...(await decrypt(raw)) };
+  } catch (e) { /* كاش تالف - نتجاهله */ }
+
+  const localMembers = db.members || [];
   setSync('محلي');
-
   try {
-    const res = await fetch(API_URL + '?action=list');
-    const j = await res.json();
-    const recs = j.records || [];
-    const audit = recs.find(r => r.id === '__audit__');
-    const remote = await Promise.all(recs.filter(r => r.id !== '__audit__').map(r => decrypt(r.payload)));
-
-    if (remote.length) db.members = remote;
-    else if (db.members.length) db.members.forEach(m => saveMemberRemote(m)); // رفع البيانات المحلية لأول مرة
-    if (audit) db.logs = await decrypt(audit.payload);
-
+    db = await loadRemote();
+    if (!db.members.length && localMembers.length) {
+      for (const m of localMembers) await saveMemberRemote(m);   // أول مرة: نرفع الكاش للشيت
+      db.members = localMembers;
+    }
     await persistLocal();
     setSync('متصل');
   } catch (e) {
@@ -164,170 +277,145 @@ async function loadData() {
   }
 }
 
-async function push(body) {
-  try {
-    const res = await fetch(API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(body)
-    });
-    const j = await res.json().catch(() => ({ ok: true }));
-    if (j.ok === false) throw new Error(j.error || 'sheet error');
-    setSync('متصل');
-  } catch (e) {
-    setSync('بدون اتصال');
-  }
-}
-
-// كل عضو يُحفظ في شيت باسم شياخته، وسجل المراقبة في شيت مستقل
-async function saveMemberRemote(m) {
-  await push({ action: 'upsert', id: m.id, sheet: m.shiakha || 'غير محدد', payload: await encrypt(m) });
-}
-async function deleteMemberRemote(id) { await push({ action: 'delete', id }); }
-async function saveAuditRemote() {
-  await push({ action: 'upsert', id: '__audit__', sheet: 'سجل المراقبة', payload: await encrypt(db.logs) });
-}
-
 /* ==================================================================
-   📜 سجل المراقبة الداخلي
+   📜 سجل المراقبة
    ================================================================== */
 async function log(action, detail = '') {
-  db.logs.unshift({
+  const entry = {
+    id: uid(),
+    at: new Date().toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'medium' }),
     user: session?.username || '-',
     role: session?.role || '-',
     action,
-    detail,
-    at: new Date().toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'medium' })
-  });
-  db.logs = db.logs.slice(0, 2000);
+    detail
+  };
+  db.logs.unshift(entry);
+  db.logs = db.logs.slice(0, LOG_LIMIT);
   await persistLocal();
-  saveAuditRemote();
-}
-
-function openLogs() {
-  if (!isAdmin()) return;
-  openModal(`
-    <div class="modal-box wide">
-      <button class="x" data-act="close">✕</button>
-      <h2>سجل المراقبة</h2>
-      <div class="tablewrap"><table>
-        <thead><tr><th>التوقيت</th><th>المستخدم</th><th>العملية</th><th>التفاصيل</th></tr></thead>
-        <tbody>${db.logs.slice(0, 300).map(l => `
-          <tr><td>${esc(l.at)}</td><td>${esc(l.user)}</td><td>${esc(l.action)}</td><td>${esc(l.detail)}</td></tr>`).join('') || '<tr><td colspan="4" class="ph">لا توجد سجلات</td></tr>'}
-        </tbody>
-      </table></div>
-      <div class="foot"><button class="btn sec" data-act="close">إغلاق</button></div>
-    </div>`);
+  const row = { id: entry.id };
+  for (const k of ['at', 'user', 'role', 'action', 'detail']) row[k] = await encText(entry[k]);
+  remote({ action: 'appendAudit', row });
 }
 
 /* ==================================================================
-   🔑 تسجيل الدخول والخروج وتطبيق الصلاحيات
+   🔑 الدخول والصلاحيات
    ================================================================== */
+async function login(uname, pass) {
+  if (!db.users.length) return null;
+  const hash = await sha256Hex(PASS_SALT + '|' + pass);
+  return db.users.find(u => u.username === uname && u.hash === hash && u.active) || null;
+}
+
+function enterApp() {
+  $('#login').hidden = true;
+  $('#app').hidden = false;
+  applyRole();
+  render();
+}
+
 async function logout() {
   await log('تسجيل خروج');
   session = null;
   activeShk = '';
   $('#q').value = '';
-  $('#app').classList.add('hidden');
-  $('#login').classList.remove('hidden');
   $('#loginForm').reset();
   closeModal();
+  $('#app').hidden = true;
+  $('#login').hidden = false;
 }
 
-function enterApp() {
-  $('#login').classList.add('hidden');
-  $('#app').classList.remove('hidden');
-  applyRole();
-  render();
-}
-
-// الصلاحيات: العناصر غير المسموحة لا تُنشأ في الـ DOM أصلاً
 function applyRole() {
-  $('#roleBadge').textContent = isAdmin() ? 'مسؤول (Admin)' : 'مدخل بيانات (User)';
-  $('#stats').classList.toggle('hidden', !isAdmin());
-  $('#adminView').classList.toggle('hidden', !isAdmin());
-  $('#userView').classList.toggle('hidden', isAdmin());
+  $('#roleBadge').textContent = (isAdmin() ? '👑 مسؤول' : '✍️ مدخل بيانات') + ' · ' + session.name;
   $('#tools').innerHTML = `
     <button class="btn" data-act="add">➕ إضافة عضو</button>
     ${isAdmin() ? `
-      <label class="btn sec sm" for="fileImport">⬆️ استيراد نسخة</label>
+      <label class="btn sec sm" for="fileImport">⬆️ استيراد</label>
       <input type="file" id="fileImport" accept=".json" hidden>
-      <button class="btn sec sm" data-act="export">⬇️ تصدير نسخة</button>
-      <button class="btn sec sm" data-act="logs">📜 سجل المراقبة</button>` : ''}
+      <button class="btn sec sm" data-act="export">⬇️ تصدير</button>
+      <button class="btn sec sm" data-act="logs">📜 السجل</button>` : ''}
     <button class="btn sec sm" data-act="sync">🔄 مزامنة</button>`;
 }
 
 /* ==================================================================
-   🖥️ العرض الرئيسي (لوحة الأدمن / نتائج البحث للمستخدم)
+   🖥️ العرض
    ================================================================== */
 function render() {
   const q = ($('#q').value || '').trim().toLowerCase();
-  const match = m => !q || m.name.toLowerCase().includes(q) || String(m.nid).includes(q) || String(m.membershipNo).toLowerCase().includes(q);
+  const match = m => !q
+    || m.name.toLowerCase().includes(q)
+    || String(m.nid).includes(q)
+    || String(m.membershipNo).toLowerCase().includes(q);
 
   if (isAdmin()) {
+    const icons = ['🏛️', '🏢', '🏬', '🏫', '🏥', '🏦', '🕌', '⛪'];
     $('#stats').innerHTML = `
-      <div class="stat ${activeShk ? '' : 'on'}" data-act="filter" data-v="">
+      <div class="stat total ${activeShk ? '' : 'on'}" data-act="filter" data-v="">
         <span>إجمالي الأعضاء</span><b>${db.members.length}</b>
       </div>
-      ${SHIAKHAT.map(s => `
+      ${db.shiakhat.map((s, i) => `
         <div class="stat ${activeShk === s ? 'on' : ''}" data-act="filter" data-v="${esc(s)}">
-          <span>${esc(s)}</span><b>${db.members.filter(m => m.shiakha === s).length}</b>
+          <span>${icons[i % icons.length]} ${esc(s)}</span>
+          <b>${db.members.filter(m => m.shiakha === s).length}</b>
         </div>`).join('')}`;
 
     const list = db.members.filter(m => match(m) && (!activeShk || m.shiakha === activeShk));
     $('#adminView').innerHTML = `
       <div class="panel"><div class="tablewrap"><table>
-        <thead><tr><th>رقم العضوية</th><th>الاسم</th><th>الرقم القومي</th><th>المحافظة</th><th>الشياخة</th><th>الموبايل</th><th>الإجراءات</th></tr></thead>
+        <thead><tr>
+          <th>رقم العضوية</th><th>الاسم</th><th>الرقم القومي</th><th>المحافظة</th>
+          <th>الشياخة</th><th>الموبايل</th><th>الإجراءات</th>
+        </tr></thead>
         <tbody>${list.map(m => `
           <tr>
-            <td>${esc(m.membershipNo)}</td>
-            <td>${esc(m.name)}</td>
-            <td dir="ltr">${esc(m.nid)}</td>
-            <td>${esc(m.gov)}</td>
-            <td>${esc(m.shiakha)}</td>
-            <td dir="ltr">${esc(m.phone)}</td>
-            <td>
-              <button class="ic" title="عرض البطاقة" data-act="view" data-id="${m.id}">🔍</button>
-              <button class="ic" title="تعديل" data-act="edit" data-id="${m.id}">✏️</button>
-              <button class="ic" title="طباعة" data-act="print" data-id="${m.id}">🖨️</button>
-              <button class="ic" title="حذف" data-act="del" data-id="${m.id}">🗑️</button>
+            <td data-label="رقم العضوية">${esc(m.membershipNo)}</td>
+            <td data-label="الاسم"><b>${esc(m.name)}</b></td>
+            <td data-label="الرقم القومي" dir="ltr">${esc(m.nid)}</td>
+            <td data-label="المحافظة">${esc(m.gov)}</td>
+            <td data-label="الشياخة">${esc(m.shiakha)}</td>
+            <td data-label="الموبايل" dir="ltr">${esc(m.phone)}</td>
+            <td data-label="الإجراءات" class="acts">
+              <button class="ic" title="عرض" data-act="view" data-id="${esc(m.id)}">🔍</button>
+              <button class="ic" title="تعديل" data-act="edit" data-id="${esc(m.id)}">✏️</button>
+              <button class="ic" title="طباعة" data-act="print" data-id="${esc(m.id)}">🖨️</button>
+              <button class="ic" title="حذف" data-act="del" data-id="${esc(m.id)}">🗑️</button>
             </td>
           </tr>`).join('') || '<tr><td colspan="7" class="ph">لا توجد نتائج</td></tr>'}
         </tbody>
       </table></div></div>`;
   } else {
+    $('#stats').innerHTML = '';
+    $('#adminView').innerHTML = '';
     const list = q ? db.members.filter(match) : [];
     $('#userView').innerHTML = !q
-      ? `<div class="empty-box">اكتب الاسم أو الرقم القومي للبحث عن عضو</div>`
+      ? `<div class="empty-box"><span>🔎</span>اكتب الاسم أو الرقم القومي للبحث عن عضو</div>`
       : list.length
         ? list.map(m => `
             <div class="row-card">
-              <div><b>${esc(m.name)}</b><small>${esc(m.nid)} • ${esc(m.membershipNo)}</small></div>
-              <button class="btn sm" data-act="view" data-id="${m.id}">عرض البيانات</button>
+              <div><b>${esc(m.name)}</b><small>${esc(m.nid)} · ${esc(m.membershipNo)}</small></div>
+              <button class="btn sm" data-act="view" data-id="${esc(m.id)}">عرض</button>
             </div>`).join('')
-        : `<div class="empty-box">لا توجد نتائج مطابقة</div>`;
+        : `<div class="empty-box"><span>😕</span>لا توجد نتائج مطابقة</div>`;
   }
 }
 
 /* ==================================================================
-   🪟 النوافذ المنبثقة
+   🪟 النوافذ
    ================================================================== */
 function openModal(html) {
   const m = $('#modal');
   m.innerHTML = html;
-  m.classList.remove('hidden');
+  m.hidden = false;
 }
 
 function closeModal() {
-  $('#modal').classList.add('hidden');
+  $('#modal').hidden = true;
   $('#modal').innerHTML = '';
   draft = {};
   editingId = null;
 }
 
-/* ---------- نموذج الإضافة / التعديل ---------- */
 function openForm(id) {
-  if (id && !isAdmin()) return;             // التعديل للأدمن فقط
+  if (id && !isAdmin()) return;
   const m = id ? db.members.find(x => x.id === id) : null;
   if (id && !m) return;
 
@@ -336,10 +424,11 @@ function openForm(id) {
 
   const v = k => { const x = m?.[k]; return x === 'لا' ? '' : esc(x ?? ''); };
   const sel = (arr, cur) => arr.map(o => `<option ${o === cur ? 'selected' : ''}>${esc(o)}</option>`).join('');
-  const up = (k, t) => `
-    <label class="up">${t}
+  const up = k => `
+    <label class="up">
+      <span class="up-t">${DOC_LABELS[k]}</span>
       <input type="file" accept="image/*" data-up="${k}" hidden>
-      <div class="prev" id="pv-${k}">${draft[k] ? `<img src="${draft[k]}">` : '<span>اضغط للرفع</span>'}</div>
+      <div class="prev" id="pv-${k}">${draft[k] ? `<img src="${draft[k]}" alt="">` : '<span>📷 اضغط للرفع</span>'}</div>
     </label>`;
 
   openModal(`
@@ -355,16 +444,11 @@ function openForm(id) {
         <label>رقم الموبايل (11 رقم)<input name="phone" value="${v('phone')}" maxlength="11" inputmode="numeric" dir="ltr" required></label>
         <label>المؤهل الدراسي<input name="qualification" value="${v('qualification')}"></label>
         <label>الموقع الحزبي<input name="party" value="${v('party')}"></label>
-        <label>الشياخة / الأمانة<select name="shiakha" required><option value="">اختر...</option>${sel(SHIAKHAT, m?.shiakha)}</select></label>
+        <label>الشياخة / الأمانة<select name="shiakha" required><option value="">اختر...</option>${sel(db.shiakhat, m?.shiakha)}</select></label>
         <label>النقابة <small>(فارغ = لا)</small><input name="union" value="${v('union')}"></label>
         <label>النادي <small>(فارغ = لا)</small><input name="club" value="${v('club')}"></label>
       </form>
-      <div class="uploads">
-        ${up('photo', 'الصورة الشخصية')}
-        ${up('idFront', 'البطاقة - الوجه')}
-        ${up('idBack', 'البطاقة - الظهر')}
-        ${up('partyCard', 'كارنيه الحزب - الوجه')}
-      </div>
+      <div class="uploads">${DOC_TYPES.map(up).join('')}</div>
       <div class="foot">
         <button class="btn" form="mForm" type="submit">💾 حفظ</button>
         <button class="btn sec" data-act="close">إلغاء</button>
@@ -397,35 +481,34 @@ async function saveMember(e) {
     qualification: f.qualification.trim(),
     party: f.party.trim(),
     shiakha: f.shiakha,
-    union: val(f.union),   // شرط: فارغ = "لا"
-    club: val(f.club)      // شرط: فارغ = "لا"
+    union: val(f.union),
+    club: val(f.club)
   };
 
   const err = validate(data, editingId);
   if (err) return toast(err, false);
 
   const now = new Date().toISOString();
-  const existing = editingId ? db.members.find(x => x.id === editingId) : null;
+  const old = editingId ? db.members.find(x => x.id === editingId) : null;
   const rec = {
-    ...(existing || { id: uid(), createdAt: now, createdBy: session.username }),
+    ...(old || { id: uid(), createdAt: now, createdBy: session.username }),
     ...data,
     ...draft,
     updatedAt: now,
     updatedBy: session.username
   };
 
-  const idx = db.members.findIndex(x => x.id === rec.id);
-  if (idx >= 0) db.members[idx] = rec; else db.members.push(rec);
+  const i = db.members.findIndex(x => x.id === rec.id);
+  if (i >= 0) db.members[i] = rec; else db.members.push(rec);
 
   await persistLocal();
-  saveMemberRemote(rec);
-  await log(idx >= 0 ? 'تعديل بيانات عضو' : 'إضافة عضو', rec.name + ' - ' + rec.membershipNo);
+  const ok = await saveMemberRemote(rec);
+  await log(i >= 0 ? 'تعديل بيانات عضو' : 'إضافة عضو', rec.name + ' - ' + rec.membershipNo);
   closeModal();
   render();
-  toast('تم الحفظ بنجاح');
+  toast(ok ? 'تم الحفظ في الشيت ✓' : 'تم الحفظ محلياً - بدون اتصال', ok);
 }
 
-/* ---------- الكارت التفصيلي (Split View) ---------- */
 function openCard(id) {
   const m = db.members.find(x => x.id === id);
   if (!m) return;
@@ -442,12 +525,12 @@ function openCard(id) {
     ['الموقع الحزبي', m.party], ['الشياخة / الأمانة', m.shiakha], ['النقابة', m.union], ['النادي', m.club]
   ];
 
-  // ملاحظة: الجانب الأيمن (info) أولاً لأن الاتجاه RTL
   openModal(`
     <div class="modal-box wide">
       <button class="x" data-act="close">✕</button>
       <div class="split">
         <div class="info">
+          <div class="chip">${esc(m.shiakha)}</div>
           <h2>${esc(m.name)}</h2>
           <dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v) || '-'}</dd></div>`).join('')}</dl>
           ${isAdmin() ? `
@@ -458,15 +541,38 @@ function openCard(id) {
             </div>` : ''}
         </div>
         <div class="docs">
-          ${img(m.photo, 'الصورة الشخصية')}
-          <div class="pair">${img(m.idFront, 'البطاقة - الوجه')}${img(m.idBack, 'البطاقة - الظهر')}</div>
-          ${img(m.partyCard, 'كارنيه الحزب - الوجه')}
+          ${img(m.photo, DOC_LABELS.photo)}
+          <div class="pair">${img(m.idFront, DOC_LABELS.idFront)}${img(m.idBack, DOC_LABELS.idBack)}</div>
+          ${img(m.partyCard, DOC_LABELS.partyCard)}
         </div>
       </div>
     </div>`);
 }
 
-/* ---------- حذف وطباعة (للأدمن فقط) ---------- */
+function openLogs() {
+  if (!isAdmin()) return;
+  openModal(`
+    <div class="modal-box wide">
+      <button class="x" data-act="close">✕</button>
+      <h2>سجل المراقبة</h2>
+      <div class="tablewrap"><table>
+        <thead><tr><th>التوقيت</th><th>المستخدم</th><th>العملية</th><th>التفاصيل</th></tr></thead>
+        <tbody>${db.logs.slice(0, 300).map(l => `
+          <tr>
+            <td data-label="التوقيت">${esc(l.at)}</td>
+            <td data-label="المستخدم">${esc(l.user)}</td>
+            <td data-label="العملية">${esc(l.action)}</td>
+            <td data-label="التفاصيل">${esc(l.detail)}</td>
+          </tr>`).join('') || '<tr><td colspan="4" class="ph">لا توجد سجلات</td></tr>'}
+        </tbody>
+      </table></div>
+      <div class="foot"><button class="btn sec" data-act="close">إغلاق</button></div>
+    </div>`);
+}
+
+/* ==================================================================
+   🗑️ حذف + 🖨️ طباعة (أدمن فقط)
+   ================================================================== */
 async function delMember(id) {
   if (!isAdmin()) return;
   const m = db.members.find(x => x.id === id);
@@ -474,11 +580,11 @@ async function delMember(id) {
   if (!confirm(`حذف العضو "${m.name}" نهائياً؟`)) return;
   db.members = db.members.filter(x => x.id !== id);
   await persistLocal();
-  deleteMemberRemote(id);
+  const ok = await deleteMemberRemote(id);
   await log('حذف عضو', m.name + ' - ' + m.membershipNo);
   closeModal();
   render();
-  toast('تم الحذف');
+  toast('تم الحذف', ok);
 }
 
 function printTemplate(m) {
@@ -507,18 +613,18 @@ function printMember(id) {
   const m = db.members.find(x => x.id === id);
   if (!m) return;
   $('#print-area').innerHTML = printTemplate(m);
-  document.body.classList.add('print-ok');   // يفتح الطباعة فقط لهذه اللحظة
+  document.body.classList.add('print-ok');
   log('طباعة بطاقة عضو', m.name + ' - ' + m.membershipNo);
   setTimeout(() => window.print(), 50);
 }
 window.addEventListener('afterprint', () => document.body.classList.remove('print-ok'));
 
 /* ==================================================================
-   💼 النسخ الاحتياطي (مشفر)
+   💼 النسخ الاحتياطي المشفر (أدمن فقط)
    ================================================================== */
 async function exportBackup() {
   if (!isAdmin()) return;
-  const blob = new Blob([JSON.stringify({ v: 1, app: 'mostakbal-watan', data: await encrypt(db) })], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify({ v: 3, app: 'mostakbal-watan', data: await encrypt(db) })], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `mostakbal-watan-backup-${new Date().toISOString().slice(0, 10)}.json`;
@@ -537,7 +643,7 @@ async function importBackup(file) {
     for (const m of d.members || []) {
       const i = db.members.findIndex(x => x.id === m.id);
       if (i >= 0) db.members[i] = m; else db.members.push(m);
-      saveMemberRemote(m);
+      await saveMemberRemote(m);
     }
     await persistLocal();
     await log('استيراد نسخة احتياطية', (d.members || []).length + ' عضو');
@@ -549,7 +655,7 @@ async function importBackup(file) {
 }
 
 /* ==================================================================
-   🎛️ الأحداث (Event Delegation)
+   🎛️ الأحداث
    ================================================================== */
 const actions = {
   close: closeModal,
@@ -563,11 +669,15 @@ const actions = {
   export: exportBackup,
   sync: async () => { await loadData(); render(); toast('تمت المزامنة'); },
   filter: d => { activeShk = activeShk === d.v ? '' : d.v; render(); },
-  zoom: d => { $('#lightbox').innerHTML = `<img src="${d.src}" alt="">`; $('#lightbox').classList.remove('hidden'); }
+  zoom: d => {
+    $('#lightbox').innerHTML = `<img src="${d.src}" alt="">`;
+    $('#lightbox').hidden = false;
+  }
 };
 
 document.addEventListener('click', e => {
   if (e.target.id === 'modal') return closeModal();
+  if (e.target.id === 'lightbox') { $('#lightbox').hidden = true; return; }
   const btn = e.target.closest('[data-act]');
   if (!btn) return;
   const fn = actions[btn.dataset.act];
@@ -596,24 +706,20 @@ document.addEventListener('change', async e => {
 });
 
 document.addEventListener('submit', e => {
-  if (e.target.id === 'loginForm') return;
   if (e.target.id === 'mForm') saveMember(e);
 });
 
 $('#loginForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const u = $('#lu').value.trim();
-  const p = $('#lp').value;
-  const user = USERS.find(x => x.username === u && x.password === p);
-  if (!user) return toast('بيانات الدخول غير صحيحة', false);
-  session = user;
+  const user = await login($('#lu').value.trim(), $('#lp').value).catch(() => null);
+  if (!user) return toast('بيانات الدخول غير صحيحة أو لا يوجد اتصال', false);
+  session = { username: user.username, role: user.role, name: user.name };
   await log('تسجيل دخول');
   enterApp();
 });
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeModal();
-  // منع الطباعة من المتصفح (Ctrl+P / Cmd+P)
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p' && !document.body.classList.contains('print-ok')) {
     e.preventDefault();
     toast('غير مصرح بطباعة هذه الصفحة من المتصفح', false);
@@ -625,6 +731,6 @@ document.addEventListener('keydown', e => {
    ================================================================== */
 (async () => {
   await loadData();
-  $('#boot').classList.add('hidden');
-  $('#login').classList.remove('hidden');
+  $('#boot').hidden = true;
+  $('#login').hidden = false;
 })();
