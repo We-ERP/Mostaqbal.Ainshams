@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>مستقبل وطن | إدارة الأعضاء</title>
+<link rel="icon" href="logo.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="boot">جارٍ التحميل...</div>
+
+<!-- شاشة تسجيل الدخول -->
+<section id="login" class="login hidden">
+  <form id="loginForm" class="lcard" autocomplete="on">
+    <img src="logo.png" alt="" onerror="this.style.display='none'">
+    <h2>مستقبل وطن</h2>
+    <p>نظام إدارة بيانات الأعضاء</p>
+    <input id="lu" placeholder="اسم المستخدم" autocomplete="username" required>
+    <input id="lp" type="password" placeholder="كلمة المرور" autocomplete="current-password" required>
+    <button class="btn block" type="submit">تسجيل الدخول</button>
+  </form>
+</section>
+
+<!-- التطبيق الرئيسي -->
+<main id="app" class="wrap hidden">
+  <header class="top">
+    <div class="brand">
+      <img src="logo.png" alt="" onerror="this.style.visibility='hidden'">
+      <div><h1>مستقبل وطن</h1><small>نظام إدارة الأعضاء</small></div>
+    </div>
+    <span class="role" id="roleBadge"></span>
+    <span class="sync" id="sync">...</span>
+    <button class="btn sec sm" data-act="logout">تسجيل الخروج</button>
+  </header>
+
+  <div class="toolbar">
+    <div class="search"><input id="q" placeholder="ابحث بالاسم أو الرقم القومي..." autocomplete="off"></div>
+    <div class="tools" id="tools"></div>
+  </div>
+
+  <section id="stats" class="stats"></section>
+  <section id="adminView"></section>
+  <section id="userView"></section>
+</main>
+
+<div id="modal" class="overlay hidden"></div>
+<div id="lightbox" class="overlay hidden" onclick="this.classList.add('hidden')"></div>
+<div id="toast" class="toast"></div>
+<div id="print-area"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
