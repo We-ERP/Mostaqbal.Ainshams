@@ -1,5 +1,5 @@
 /* ==================================================================
-   مستقبل وطن | منطق النظام - v3
+   مستقبل وطن | منطق النظام - v4
    ================================================================== */
 
 /* ==================================================================
@@ -16,27 +16,64 @@ const PASS_SALT = 'MW-2026';
 const API_URL = 'https://script.google.com/macros/s/AKfycbxfaAF0VJ0PHZj0NfQvKtI7k_U9Sm-wVcQiuYwrD9e6Knli4dRHDlb0uhgo-MW0fEhc/exec';
 
 // 🗄️ مفتاح الكاش المحلي (للعمل بدون اتصال)
-const STORE_KEY = 'mw_cache_v3';
+const STORE_KEY = 'mw_cache_v4';
 
 // 🏛️ قائمة احتياطية للشياخات (القائمة الفعلية بتيجي من شيت "الإعدادات")
 const DEFAULT_SHIAKHAT = ['شياخة الأول', 'شياخة الثاني', 'شياخة الثالث', 'أمانة المركز', 'أمانة الشباب'];
 
 const GOVS = ['القاهرة','الجيزة','الإسكندرية','الدقهلية','البحر الأحمر','البحيرة','الفيوم','الغربية','الإسماعيلية','المنوفية','المنيا','القليوبية','الوادي الجديد','السويس','أسوان','أسيوط','بني سويف','بورسعيد','دمياط','الشرقية','جنوب سيناء','كفر الشيخ','مطروح','الأقصر','قنا','شمال سيناء','سوهاج'];
+const MONTHS = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
 
-// الحقول النصية للعضو (كلها مشفرة ما عدا id)
-const FIELDS = ['membershipNo','name','nid','birth','gov','phone','qualification','party','shiakha','union','club','createdAt','updatedAt','createdBy','updatedBy'];
-// المستندات المصورة
+// بيانات العضو وأسماء الحقول
+const FIELD_LABELS = {
+  membershipNo: 'رقم العضوية', name: 'الاسم', nid: 'الرقم القومي', birth: 'تاريخ الميلاد',
+  gov: 'المحافظة', phone: 'الموبايل', qualification: 'المؤهل الدراسي', party: 'الموقع الحزبي',
+  shiakha: 'الشياخة / الأمانة', union: 'النقابة', club: 'النادي', address: 'العنوان بالكامل'
+};
+const FIELDS = [...Object.keys(FIELD_LABELS), 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'];
+
+// صلاحيات العناصر (كل صلاحية منفصلة)
+const ACTION_PERMS = {
+  'members.view': 'عرض قائمة الأعضاء',
+  'members.add': 'إضافة عضو',
+  'members.edit': 'تعديل عضو',
+  'members.delete': 'حذف عضو',
+  'members.print': 'طباعة البروفايل',
+  'members.export': 'تصدير Excel',
+  'members.scan': 'قراءة الرقم والاسم من صورة البطاقة',
+  'docs.view': 'عرض صور المستندات',
+  'stats.view': 'كروت الإحصائيات',
+  'backup': 'نسخ احتياطي واستيراد',
+  'db.members': 'شيتات الأعضاء (قاعدة البيانات)',
+  'db.docs': 'شيت المستندات',
+  'db.users': 'شيت الصلاحيات',
+  'db.settings': 'شيت الإعدادات',
+  'db.logs': 'شيت سجل المراقبة'
+};
+const ALL_PERMS = {
+  ...ACTION_PERMS,
+  ...Object.fromEntries(Object.entries(FIELD_LABELS).map(([k, l]) => ['field.' + k, 'عرض: ' + l]))
+};
+const DEFAULT_USER_PERMS = Object.fromEntries(Object.keys(ALL_PERMS).map(k =>
+  [k, ['members.view', 'members.add', 'docs.view'].includes(k) || k.startsWith('field.')]
+));
+
 const DOC_TYPES = ['photo', 'idFront', 'idBack', 'partyCard'];
 const DOC_LABELS = { photo: 'الصورة الشخصية', idFront: 'البطاقة - الوجه', idBack: 'البطاقة - الظهر', partyCard: 'كارنيه الحزب - الوجه' };
-const DOC_CHUNK = 24000;   // حجم كل قطعة صورة قبل التشفير (حد الخلية 50,000 حرف)
+const DOC_CHUNK = 24000;   // حجم القطعة قبل التشفير (حد الخلية 50,000 حرف)
 const LOG_LIMIT = 500;
+const SHEET_COLORS = ['#3A86FF', '#7C3AED', '#0EA5E9', '#F59E0B', '#10B981', '#EF4444', '#EC4899', '#14B8A6'];
+const LTR_KEYS = ['membershipNo', 'nid', 'phone', 'birth'];
+const TABLE_COLS = ['membershipNo', 'name', 'nid', 'birth', 'gov', 'shiakha', 'phone'];
+const PERM_FOR_VIEW = { home: 'members.view', docs: 'db.docs', users: 'db.users', settings: 'db.settings', logs: 'db.logs' };
 
 /* ==================================================================
    🧩 الحالة
    ================================================================== */
-let db = { members: [], users: [], shiakhat: DEFAULT_SHIAKHAT, logs: [] };
+let db = { members: [], users: [], shiakhat: DEFAULT_SHIAKHAT, logs: [], pending: [] };
 let session = null;
-let activeShk = '';
+let view = { type: 'home' };
+let filters = { q: '', shk: '', month: '', year: '' };
 let editingId = null;
 let draft = {};
 
@@ -46,8 +83,13 @@ let draft = {};
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const isAdmin = () => session?.role === 'admin';
+const can = k => !!session && (isAdmin() || !!session.perms?.[k]);
+const canField = k => can('field.' + k);
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
-const toLatin = s => String(s ?? '').replace(/[\u0660-\u0669]/g, d => String(d.charCodeAt(0) - 1632));
+const normDigits = s => String(s ?? '')
+  .replace(/[\u0660-\u0669]/g, d => String(d.charCodeAt(0) - 1632))
+  .replace(/[\u06F0-\u06F9]/g, d => String(d.charCodeAt(0) - 1776));
+const toLatin = s => normDigits(s);
 const val = v => (v && String(v).trim()) ? String(v).trim() : 'لا';
 
 function toast(msg, ok = true) {
@@ -61,12 +103,26 @@ function toast(msg, ok = true) {
 function setSync(s) {
   const el = $('#sync');
   if (!el) return;
-  el.textContent = '● ' + s;
+  const pend = db.pending.length ? ` · ⏳ ${db.pending.length}` : '';
+  el.textContent = '● ' + s + pend;
   el.className = 'sync ' + (s === 'متصل' ? 'ok' : s === 'بدون اتصال' ? 'off' : '');
 }
 
+// تاريخ الميلاد من الرقم القومي (2 = 1900s، 3 = 2000s)
+function birthFromNid(n) {
+  const s = String(n || '');
+  if (!/^[23]\d{13}$/.test(s)) return '';
+  const y = (s[0] === '2' ? 1900 : 2000) + Number(s.slice(1, 3));
+  const mo = Number(s.slice(3, 5)), d = Number(s.slice(5, 7));
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return '';
+  return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+const birthMonth = m => (m.birth ? Number(m.birth.slice(5, 7)) : '');
+const birthYear = m => (m.birth ? m.birth.slice(0, 4) : '');
+
 /* ==================================================================
-   🔐 التشفير (AES-GCM + PBKDF2) - كل قيمة لها IV عشوائي خاص بيها
+   🔐 التشفير (AES-GCM + PBKDF2) - كل قيمة لها IV عشوائي
    ================================================================== */
 const te = new TextEncoder(), td = new TextDecoder();
 let cryptoKey = null;
@@ -84,16 +140,19 @@ async function getKey() {
   return cryptoKey;
 }
 
+// البادئة M1: بتمنع Google Sheets من تفسير القيمة كمعادلة لو بدأت بـ + أو -
 async function encText(s) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await getKey(), te.encode(String(s ?? '')));
-  return b64(iv) + '.' + b64(new Uint8Array(ct));
+  return 'M1:' + b64(iv) + '.' + b64(new Uint8Array(ct));
 }
 
 async function decText(s) {
   if (!s) return '';
-  const [iv, data] = String(s).split('.');
-  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await getKey(), unb64(data));
+  let t = String(s);
+  if (t.startsWith('M1:')) t = t.slice(3);
+  const [iv, d] = t.split('.');
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await getKey(), unb64(d));
   return td.decode(pt);
 }
 
@@ -101,7 +160,6 @@ async function safeDec(s) {
   try { return await decText(s); } catch (e) { return ''; }
 }
 
-// تشفير كامل للكائن (للكاش المحلي والنسخ الاحتياطي)
 async function encrypt(obj) { return encText(JSON.stringify(obj)); }
 async function decrypt(str) { return JSON.parse(await decText(str)); }
 
@@ -135,7 +193,52 @@ function compressImage(file, maxW = 800, quality = 0.65) {
 }
 
 /* ==================================================================
-   🌐 الاتصال بالشيت
+   🔎 قراءة البطاقة (OCR) - الرقم القومي والاسم
+   ================================================================== */
+let ocrPromise = null;
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve();
+  if (ocrPromise) return ocrPromise;
+  ocrPromise = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+    s.onload = res;
+    s.onerror = () => { ocrPromise = null; rej(new Error('ocr')); };
+    document.head.appendChild(s);
+  });
+  return ocrPromise;
+}
+
+// يستخرج الرقم القومي (حتى لو فيه أرقام هندي ومسافات) والاسم بعد كلمة "الاسم"
+function parseIdCard(text) {
+  const raw = String(text || '');
+  const digits = normDigits(raw).replace(/(?<=\d)[\s\-.]+(?=\d)/g, '');
+  const m = digits.match(/[23]\d{13}/);
+  const lines = raw.split(/\n+/).map(s => s.trim()).filter(Boolean);
+  let name = '';
+  const i = lines.findIndex(l => /الاسم/.test(l));
+  if (i >= 0) {
+    const after = lines[i].replace(/^.*?الاسم\s*[:：]?\s*/, '');
+    name = /[\u0600-\u06FF]/.test(after) ? after : (lines[i + 1] || '');
+  }
+  if (!name) {
+    name = lines
+      .filter(l => /^[\u0600-\u06FF\s]+$/.test(l))
+      .sort((a, b) => b.trim().split(/\s+/).length - a.trim().split(/\s+/).length)[0] || '';
+  }
+  name = name.replace(/[^\u0600-\u06FF\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  return { nid: m ? m[0] : '', name };
+}
+
+async function scanIdFile(file) {
+  toast('جارٍ قراءة البطاقة...');
+  await loadTesseract();
+  const r = await window.Tesseract.recognize(file, 'ara+eng');
+  return parseIdCard(r.data.text);
+}
+
+/* ==================================================================
+   🌐 الاتصال بالشيت + الكاش + قائمة الانتظار
    ================================================================== */
 async function callApi(body) {
   const res = await fetch(API_URL, {
@@ -159,7 +262,42 @@ async function remote(body) {
   }
 }
 
-// تحويل العضو لصف مشفر (كل خلية مشفرة)
+// الحفظ المؤجل: أي عملية ما وصلتش للشيت بتفضل في الانتظار لحد ما تتأكد
+function queue(op, id = '') {
+  db.pending = db.pending.filter(p => !(p.op === op && p.id === id));
+  db.pending.push({ op, id });
+  persistLocal();
+  setSync(navigator.onLine ? 'بدون اتصال' : 'بدون اتصال');
+}
+function unqueue(id) {
+  db.pending = db.pending.filter(p => p.id !== id);
+}
+
+async function syncPending() {
+  if (!db.pending.length) return true;
+  const rest = [];
+  for (const p of db.pending) {
+    let ok = false;
+    if (p.op === 'save') {
+      const m = db.members.find(x => x.id === p.id);
+      ok = m ? await saveMemberRemote(m) : true;
+    } else if (p.op === 'delete') {
+      ok = await remote({ action: 'deleteMember', id: p.id });
+    } else if (p.op === 'users') {
+      ok = true;
+      for (const u of db.users) ok = (await saveUserRemote(u)) && ok;
+    } else if (p.op === 'settings') {
+      ok = await remote({ action: 'saveSettings', list: db.shiakhat });
+    }
+    if (!ok) rest.push(p);
+  }
+  db.pending = rest;
+  await persistLocal();
+  setSync(rest.length ? 'بدون اتصال' : 'متصل');
+  return rest.length === 0;
+}
+
+// تشفير كل حقل في العضو بشكل منفصل (الهيدرات تفضل واضحة في الشيت)
 async function encodeMember(m) {
   const row = { id: m.id };
   for (const f of FIELDS) row[f] = await encText(m[f]);
@@ -192,11 +330,22 @@ async function saveMemberRemote(m) {
   return remote({ action: 'saveDocs', memberId: m.id, rows: docs });
 }
 
-async function deleteMemberRemote(id) {
-  return remote({ action: 'deleteMember', id });
+async function saveUserRemote(u) {
+  const ok = await remote({
+    action: 'saveUser',
+    user: {
+      username: u.username, name: u.name, role: u.role, active: u.active,
+      perms: JSON.stringify(u.perms || {}), passwordHash: u.newHash || ''
+    }
+  });
+  if (ok) delete u.newHash;
+  return ok;
 }
 
-// تحميل كل البيانات وفك تشفيرها
+function parsePerms(s) {
+  try { return JSON.parse(String(s || '{}')); } catch (e) { return {}; }
+}
+
 async function loadRemote() {
   const res = await fetch(API_URL + '?action=all');
   const j = await res.json();
@@ -221,9 +370,10 @@ async function loadRemote() {
   const users = (j.users || []).map(u => ({
     username: String(u.username),
     hash: String(u.passwordHash),
-    role: String(u.role),
-    name: String(u.name),
-    active: String(u.active).toUpperCase() !== 'FALSE'
+    role: String(u.role || 'user'),
+    name: String(u.name || ''),
+    active: String(u.active).toUpperCase() !== 'FALSE',
+    perms: parsePerms(u.perms)
   }));
 
   const shiakhat = (j.settings || []).map(String).filter(Boolean);
@@ -246,7 +396,7 @@ async function loadRemote() {
 }
 
 /* ==================================================================
-   💾 الكاش المحلي
+   💾 الكاش المحلي والتحميل
    ================================================================== */
 async function persistLocal() {
   try {
@@ -261,20 +411,46 @@ async function loadData() {
     const raw = localStorage.getItem(STORE_KEY);
     if (raw) db = { ...db, ...(await decrypt(raw)) };
   } catch (e) { /* كاش تالف - نتجاهله */ }
-
-  const localMembers = db.members || [];
+  db.pending = db.pending || [];
+  const local = db;
   setSync('محلي');
+
   try {
-    db = await loadRemote();
-    if (!db.members.length && localMembers.length) {
-      for (const m of localMembers) await saveMemberRemote(m);   // أول مرة: نرفع الكاش للشيت
-      db.members = localMembers;
+    const fresh = await loadRemote();
+    const pend = local.pending;
+    const localById = Object.fromEntries(local.members.map(m => [m.id, m]));
+    const delIds = new Set(pend.filter(p => p.op === 'delete').map(p => p.id));
+    const saveIds = new Set(pend.filter(p => p.op === 'save').map(p => p.id));
+
+    // الأعضاء اللي لسه مستنيين يتحفظوا بيفضلوا موجودين، ومش هيتشالوا لو الشيت ما وصلش
+    let members = fresh.members
+      .filter(m => !delIds.has(m.id))
+      .map(m => (saveIds.has(m.id) && localById[m.id]) ? localById[m.id] : m);
+    for (const id of saveIds) {
+      if (localById[id] && !members.some(m => m.id === id)) members.push(localById[id]);
     }
-    await persistLocal();
+
+    db = { ...fresh, members, pending: pend };
+    if (pend.some(p => p.op === 'users')) db.users = local.users;
+    if (pend.some(p => p.op === 'settings')) db.shiakhat = local.shiakhat;
     setSync('متصل');
+    await syncPending();
+    if (session) refreshSession();
   } catch (e) {
     setSync('بدون اتصال');
   }
+  await persistLocal();
+}
+
+// تحديث صلاحيات الجلسة الحالية، وتسجيل الخروج لو الحساب اتعطل
+function refreshSession() {
+  const u = db.users.find(x => x.username === session.username);
+  if (!u || !u.active) {
+    toast('تم تعطيل حسابك - تواصل مع الأدمن', false);
+    logout();
+    return;
+  }
+  session = { username: u.username, role: u.role, name: u.name, perms: u.perms };
 }
 
 /* ==================================================================
@@ -298,104 +474,318 @@ async function log(action, detail = '') {
 }
 
 /* ==================================================================
-   🔑 الدخول والصلاحيات
+   🔑 الدخول والخروج
    ================================================================== */
 async function login(uname, pass) {
-  if (!db.users.length) return null;
+  const u = db.users.find(x => x.username === uname);
+  if (!u) return null;
   const hash = await sha256Hex(PASS_SALT + '|' + pass);
-  return db.users.find(u => u.username === uname && u.hash === hash && u.active) || null;
+  if (u.hash !== hash) return null;
+  if (!u.active) return { disabled: true };
+  return { user: u };
 }
 
 function enterApp() {
   $('#login').hidden = true;
   $('#app').hidden = false;
+  view = { type: 'home' };
   applyRole();
-  render();
+  renderAll();
 }
 
 async function logout() {
-  await log('تسجيل خروج');
+  if (session) await log('تسجيل خروج');
   session = null;
-  activeShk = '';
-  $('#q').value = '';
+  view = { type: 'home' };
+  filters = { q: '', shk: '', month: '', year: '' };
   $('#loginForm').reset();
   closeModal();
+  toggleSide(false);
   $('#app').hidden = true;
   $('#login').hidden = false;
 }
 
 function applyRole() {
-  $('#roleBadge').textContent = (isAdmin() ? '👑 مسؤول' : '✍️ مدخل بيانات') + ' · ' + session.name;
-  $('#tools').innerHTML = `
-    <button class="btn" data-act="add">➕ إضافة عضو</button>
-    ${isAdmin() ? `
-      <label class="btn sec sm" for="fileImport">⬆️ استيراد</label>
-      <input type="file" id="fileImport" accept=".json" hidden>
-      <button class="btn sec sm" data-act="export">⬇️ تصدير</button>
-      <button class="btn sec sm" data-act="logs">📜 السجل</button>` : ''}
-    <button class="btn sec sm" data-act="sync">🔄 مزامنة</button>`;
+  $('#roleBadge').textContent = (isAdmin() ? '👑 أدمن' : '✍️ مستخدم') + ' · ' + session.name;
+}
+
+/* ==================================================================
+   🧭 القائمة الجانبية (قاعدة البيانات)
+   ================================================================== */
+function navGroups() {
+  const groups = [];
+  const home = [];
+  if (can('members.view')) home.push({ key: 'home', icon: '🏠', label: 'كل الأعضاء', color: '#3A86FF', count: db.members.length });
+  if (home.length) groups.push({ title: 'الرئيسية', items: home });
+
+  const dbItems = [];
+  if (can('db.members')) {
+    db.shiakhat.forEach((s, i) => dbItems.push({
+      key: 'shk:' + s, icon: '🗂️', label: s,
+      count: db.members.filter(m => m.shiakha === s).length,
+      color: SHEET_COLORS[i % SHEET_COLORS.length]
+    }));
+  }
+  if (can('db.docs')) dbItems.push({ key: 'docs', icon: '🖼️', label: 'شيت المستندات', color: '#7C3AED' });
+  if (can('db.users')) dbItems.push({ key: 'users', icon: '🔐', label: 'شيت الصلاحيات', color: '#F59E0B', count: db.users.length });
+  if (can('db.settings')) dbItems.push({ key: 'settings', icon: '⚙️', label: 'شيت الإعدادات', color: '#10B981' });
+  if (can('db.logs')) dbItems.push({ key: 'logs', icon: '📜', label: 'شيت سجل المراقبة', color: '#EF4444', count: db.logs.length });
+  if (dbItems.length) groups.push({ title: 'قاعدة البيانات', items: dbItems });
+
+  const tools = [];
+  if (can('members.export')) tools.push({ key: 'export', action: true, icon: '📊', label: 'تصدير Excel', color: '#059669' });
+  if (can('backup')) tools.push({ key: 'backup', action: true, icon: '💾', label: 'نسخ احتياطي / استيراد', color: '#0EA5E9' });
+  if (tools.length) groups.push({ title: 'أدوات', items: tools });
+  return groups;
+}
+
+function isActive(key) {
+  if (key === 'home') return view.type === 'home';
+  if (key.startsWith('shk:')) return view.type === 'shk' && 'shk:' + view.name === key;
+  return view.type === key;
+}
+
+function renderSide() {
+  $('#side').innerHTML = `
+    <div class="side-head">
+      <div class="logo-chip sm"><img src="logo.png" alt="" onerror="this.parentElement.hidden=true"></div>
+      <div><b>مستقبل وطن</b><small>${esc(session?.name || '')}</small></div>
+    </div>
+    ${navGroups().map(g => `
+      <div class="nav-title">${g.title}</div>
+      ${g.items.map(it => `
+        <button class="nav ${isActive(it.key) ? 'on' : ''}" data-act="${it.action ? it.key : 'go'}" data-key="${esc(it.key)}" style="--c:${it.color}">
+          <span class="nav-ic">${it.icon}</span>
+          <span class="nav-l">${esc(it.label)}</span>
+          ${it.count !== undefined ? `<b class="nav-n">${it.count}</b>` : ''}
+        </button>`).join('')}`).join('')}
+    <button class="nav out" data-act="logout"><span class="nav-ic">🚪</span><span class="nav-l">تسجيل الخروج</span></button>`;
+}
+
+function go(key) {
+  if (key === 'home') view = { type: 'home' };
+  else if (key.startsWith('shk:')) view = { type: 'shk', name: key.slice(4) };
+  else view = { type: key };
+  toggleSide(false);
+  renderAll();
+}
+
+function toggleSide(open) {
+  $('#side').classList.toggle('open', !!open);
+  $('#scrim').hidden = !open;
 }
 
 /* ==================================================================
    🖥️ العرض
    ================================================================== */
-function render() {
-  const q = ($('#q').value || '').trim().toLowerCase();
-  const match = m => !q
-    || m.name.toLowerCase().includes(q)
-    || String(m.nid).includes(q)
-    || String(m.membershipNo).toLowerCase().includes(q);
+function renderAll() {
+  if (!session) return;
+  if (!allowedView()) view = { type: 'home' };
+  renderSide();
+  renderHead();
+  renderToolbar();
+  renderStats();
+  renderMain();
+  setSync(db.pending.length ? 'بدون اتصال' : 'متصل');
+}
 
-  if (isAdmin()) {
-    const icons = ['🏛️', '🏢', '🏬', '🏫', '🏥', '🏦', '🕌', '⛪'];
-    $('#stats').innerHTML = `
-      <div class="stat total ${activeShk ? '' : 'on'}" data-act="filter" data-v="">
-        <span>إجمالي الأعضاء</span><b>${db.members.length}</b>
-      </div>
-      ${db.shiakhat.map((s, i) => `
-        <div class="stat ${activeShk === s ? 'on' : ''}" data-act="filter" data-v="${esc(s)}">
-          <span>${icons[i % icons.length]} ${esc(s)}</span>
-          <b>${db.members.filter(m => m.shiakha === s).length}</b>
-        </div>`).join('')}`;
+function allowedView() {
+  if (view.type === 'shk') return can('db.members');
+  return can(PERM_FOR_VIEW[view.type]);
+}
 
-    const list = db.members.filter(m => match(m) && (!activeShk || m.shiakha === activeShk));
-    $('#adminView').innerHTML = `
-      <div class="panel"><div class="tablewrap"><table>
-        <thead><tr>
-          <th>رقم العضوية</th><th>الاسم</th><th>الرقم القومي</th><th>المحافظة</th>
-          <th>الشياخة</th><th>الموبايل</th><th>الإجراءات</th>
-        </tr></thead>
-        <tbody>${list.map(m => `
-          <tr>
-            <td data-label="رقم العضوية">${esc(m.membershipNo)}</td>
-            <td data-label="الاسم"><b>${esc(m.name)}</b></td>
-            <td data-label="الرقم القومي" dir="ltr">${esc(m.nid)}</td>
-            <td data-label="المحافظة">${esc(m.gov)}</td>
-            <td data-label="الشياخة">${esc(m.shiakha)}</td>
-            <td data-label="الموبايل" dir="ltr">${esc(m.phone)}</td>
-            <td data-label="الإجراءات" class="acts">
-              <button class="ic" title="عرض" data-act="view" data-id="${esc(m.id)}">🔍</button>
-              <button class="ic" title="تعديل" data-act="edit" data-id="${esc(m.id)}">✏️</button>
-              <button class="ic" title="طباعة" data-act="print" data-id="${esc(m.id)}">🖨️</button>
-              <button class="ic" title="حذف" data-act="del" data-id="${esc(m.id)}">🗑️</button>
-            </td>
-          </tr>`).join('') || '<tr><td colspan="7" class="ph">لا توجد نتائج</td></tr>'}
-        </tbody>
-      </table></div></div>`;
-  } else {
-    $('#stats').innerHTML = '';
-    $('#adminView').innerHTML = '';
-    const list = q ? db.members.filter(match) : [];
-    $('#userView').innerHTML = !q
-      ? `<div class="empty-box"><span>🔎</span>اكتب الاسم أو الرقم القومي للبحث عن عضو</div>`
-      : list.length
-        ? list.map(m => `
-            <div class="row-card">
-              <div><b>${esc(m.name)}</b><small>${esc(m.nid)} · ${esc(m.membershipNo)}</small></div>
-              <button class="btn sm" data-act="view" data-id="${esc(m.id)}">عرض</button>
-            </div>`).join('')
-        : `<div class="empty-box"><span>😕</span>لا توجد نتائج مطابقة</div>`;
+function scopeMembers() {
+  let list = db.members;
+  if (view.type === 'shk') list = list.filter(m => m.shiakha === view.name);
+  else if (filters.shk) list = list.filter(m => m.shiakha === filters.shk);
+  return list;
+}
+
+function filtered() {
+  const q = filters.q.trim().toLowerCase();
+  return scopeMembers().filter(m =>
+    (!q || (m.name || '').toLowerCase().includes(q) || String(m.nid).includes(q) || String(m.membershipNo).toLowerCase().includes(q)) &&
+    (!filters.month || String(birthMonth(m)) === String(filters.month)) &&
+    (!filters.year || birthYear(m) === String(filters.year))
+  );
+}
+
+function yearsList() {
+  return [...new Set(db.members.map(birthYear).filter(Boolean))].sort((a, b) => b - a);
+}
+
+function renderHead() {
+  let title, sub, count = '';
+  if (view.type === 'home') { title = 'كل الأعضاء'; sub = 'جميع شيتات الشياخات'; count = filtered().length + ' عضو'; }
+  else if (view.type === 'shk') { title = 'شيت: ' + view.name; sub = 'قاعدة بيانات الشياخة'; count = filtered().length + ' صف'; }
+  else {
+    const T = { docs: 'شيت المستندات', users: 'شيت الصلاحيات', settings: 'شيت الإعدادات', logs: 'شيت سجل المراقبة' };
+    title = T[view.type] || ''; sub = 'قاعدة البيانات';
   }
+  $('#pageHead').innerHTML = `
+    <div class="page-head">
+      <button class="btn sec sm menu" data-act="menu" aria-label="القائمة">☰</button>
+      <div><h2>${esc(title)}</h2><small>${esc(sub)}</small></div>
+      <span class="count-pill">${count}</span>
+    </div>`;
+}
+
+function renderToolbar() {
+  const tb = $('#toolbar');
+  if (view.type === 'home' || view.type === 'shk') {
+    tb.innerHTML = `
+      <div class="search"><input id="q" type="search" placeholder="بحث بالاسم أو الرقم القومي أو رقم العضوية" value="${esc(filters.q)}" autocomplete="off"></div>
+      <select id="fMonth" class="sel"><option value="">كل الشهور</option>${MONTHS.map((m, i) => `<option value="${i + 1}" ${String(filters.month) === String(i + 1) ? 'selected' : ''}>${m}</option>`).join('')}</select>
+      <select id="fYear" class="sel"><option value="">كل السنين</option>${yearsList().map(y => `<option ${String(filters.year) === y ? 'selected' : ''}>${y}</option>`).join('')}</select>
+      <div class="tools">
+        ${can('members.add') ? `<button class="btn" data-act="add">➕ إضافة عضو</button>` : ''}
+        ${can('members.export') ? `<button class="btn sec" data-act="export">📊 Excel</button>` : ''}
+      </div>`;
+  } else if (view.type === 'users') {
+    tb.innerHTML = isAdmin() ? `<div class="tools"><button class="btn" data-act="newUser">➕ إضافة مستخدم</button></div>` : '';
+  } else {
+    tb.innerHTML = '';
+  }
+}
+
+function renderStats() {
+  const el = $('#stats');
+  if (!(view.type === 'home' && can('stats.view'))) { el.innerHTML = ''; return; }
+  const icons = ['🏛️', '🏢', '🏬', '🏫', '🏥', '🏦', '🕌', '⛪'];
+  el.innerHTML = `
+    <div class="stat total ${filters.shk ? '' : 'on'}" data-act="filter" data-v="">
+      <span>إجمالي الأعضاء</span><b>${db.members.length}</b>
+    </div>
+    ${db.shiakhat.map((s, i) => `
+      <div class="stat ${filters.shk === s ? 'on' : ''}" data-act="filter" data-v="${esc(s)}">
+        <span>${icons[i % icons.length]} ${esc(s)}</span>
+        <b>${db.members.filter(m => m.shiakha === s).length}</b>
+      </div>`).join('')}`;
+}
+
+function renderMain() {
+  const main = $('#main');
+  if (!allowedView()) { main.innerHTML = '<div class="empty-box"><span>🔒</span>لا تملك صلاحية عرض هذا القسم</div>'; return; }
+  if (view.type === 'home' || view.type === 'shk') return renderMembers(main);
+  if (view.type === 'docs') return renderDocs(main);
+  if (view.type === 'users') return renderUsers(main);
+  if (view.type === 'settings') return renderSettings(main);
+  if (view.type === 'logs') return renderLogs(main);
+}
+
+function cellHtml(m, k) {
+  if (k === 'name') return `<b>${esc(m.name)}</b>`;
+  return esc(m[k]);
+}
+
+function rowActs(m) {
+  return `
+    ${can('members.view') ? `<button class="ic" title="عرض" data-act="view" data-id="${esc(m.id)}">🔍</button>` : ''}
+    ${can('members.edit') ? `<button class="ic" title="تعديل" data-act="edit" data-id="${esc(m.id)}">✏️</button>` : ''}
+    ${can('members.print') ? `<button class="ic" title="طباعة" data-act="print" data-id="${esc(m.id)}">🖨️</button>` : ''}
+    ${can('members.delete') ? `<button class="ic" title="حذف" data-act="del" data-id="${esc(m.id)}">🗑️</button>` : ''}`;
+}
+
+function renderMembers(main) {
+  const cols = TABLE_COLS.filter(k => canField(k));
+  const showActs = can('members.view') || can('members.edit') || can('members.print') || can('members.delete');
+  const list = filtered();
+  const colspan = cols.length + (showActs ? 1 : 0);
+  main.innerHTML = `
+    <div class="panel"><div class="tablewrap"><table>
+      <thead><tr>
+        ${cols.map(k => `<th>${FIELD_LABELS[k]}</th>`).join('')}
+        ${showActs ? '<th>الإجراءات</th>' : ''}
+      </tr></thead>
+      <tbody>${list.map(m => `
+        <tr>
+          ${cols.map(k => `<td data-label="${FIELD_LABELS[k]}" ${LTR_KEYS.includes(k) ? 'dir="ltr"' : ''}>${cellHtml(m, k)}</td>`).join('')}
+          ${showActs ? `<td data-label="الإجراءات" class="acts">${rowActs(m)}</td>` : ''}
+        </tr>`).join('') || `<tr><td colspan="${colspan || 1}" class="ph">لا توجد نتائج</td></tr>`}
+      </tbody>
+    </table></div></div>`;
+}
+
+function renderDocs(main) {
+  const rows = [];
+  db.members.forEach(m => DOC_TYPES.forEach(t => {
+    if (m[t]) rows.push({ m, t, kb: Math.round(m[t].length * 0.75 / 1024) });
+  }));
+  main.innerHTML = `
+    <div class="panel"><div class="tablewrap"><table>
+      <thead><tr><th>العضو</th><th>الشياخة</th><th>نوع المستند</th><th>الحجم</th><th>معاينة</th></tr></thead>
+      <tbody>${rows.map(r => `
+        <tr>
+          <td data-label="العضو"><b>${esc(r.m.name)}</b></td>
+          <td data-label="الشياخة">${esc(r.m.shiakha)}</td>
+          <td data-label="النوع">${DOC_LABELS[r.t]}</td>
+          <td data-label="الحجم" dir="ltr">${r.kb} KB</td>
+          <td data-label="معاينة" class="acts">${can('docs.view')
+            ? `<button class="ic" title="معاينة" data-act="zoom" data-src="${r.m[r.t]}">🖼️</button>` : '—'}</td>
+        </tr>`).join('') || '<tr><td colspan="5" class="ph">لا توجد مستندات</td></tr>'}
+      </tbody>
+    </table></div></div>`;
+}
+
+function renderUsers(main) {
+  main.innerHTML = `
+    <div class="panel"><div class="tablewrap"><table>
+      <thead><tr><th>اسم المستخدم</th><th>الاسم</th><th>الدور</th><th>الحالة</th><th>الإجراءات</th></tr></thead>
+      <tbody>${db.users.map(u => `
+        <tr>
+          <td data-label="المستخدم" dir="ltr">${esc(u.username)}</td>
+          <td data-label="الاسم">${esc(u.name)}</td>
+          <td data-label="الدور">${u.role === 'admin' ? '👑 أدمن' : 'مستخدم'}</td>
+          <td data-label="الحالة"><span class="tag ${u.active ? 'ok' : 'off'}">${u.active ? 'مفعّل' : 'معطّل'}</span></td>
+          <td data-label="الإجراءات" class="acts">
+            ${isAdmin() ? `<button class="btn sm sec" data-act="editUser" data-u="${esc(u.username)}">✏️ صلاحيات</button>` : ''}
+            ${isAdmin() ? `<button class="btn sm ${u.active ? 'danger' : ''}" data-act="toggleUser" data-u="${esc(u.username)}" ${u.username === session.username ? 'disabled' : ''}>${u.active ? 'تعطيل' : 'تفعيل'}</button>` : ''}
+          </td>
+        </tr>`).join('')}
+      </tbody>
+    </table></div></div>`;
+}
+
+function renderSettings(main) {
+  main.innerHTML = `
+    <div class="grid2">
+      <div class="panel pad">
+        <h3>🏛️ الشياخات / الأمانات</h3>
+        <div class="chips">${db.shiakhat.map((s, i) => `
+          <span class="chip-x" style="--c:${SHEET_COLORS[i % SHEET_COLORS.length]}">${esc(s)}
+            ${isAdmin() ? `<button data-act="rmShk" data-i="${i}" title="حذف">✕</button>` : ''}</span>`).join('')}
+        </div>
+        ${isAdmin() ? `
+          <form id="shkForm" class="addrow">
+            <input id="newShk" placeholder="اسم شياخة / أمانة جديدة" autocomplete="off">
+            <button class="btn sm" type="submit">إضافة</button>
+          </form>` : ''}
+        <small class="hint">كل شياخة بيتعمل لها شيت أوتوماتيك عند أول عضو يتضاف فيها.</small>
+      </div>
+      <div class="panel pad">
+        <h3>👥 تعطيل المستخدمين</h3>
+        ${db.users.map(u => `
+          <div class="urow">
+            <div><b>${esc(u.name)}</b><small dir="ltr">${esc(u.username)}</small></div>
+            ${isAdmin() ? `<button class="btn sm ${u.active ? 'danger' : ''}" data-act="toggleUser" data-u="${esc(u.username)}" ${u.username === session.username ? 'disabled' : ''}>${u.active ? 'تعطيل' : 'تفعيل'}</button>` : `<span class="tag ${u.active ? 'ok' : 'off'}">${u.active ? 'مفعّل' : 'معطّل'}</span>`}
+          </div>`).join('')}
+      </div>
+    </div>`;
+}
+
+function renderLogs(main) {
+  main.innerHTML = `
+    <div class="panel"><div class="tablewrap"><table>
+      <thead><tr><th>التوقيت</th><th>المستخدم</th><th>العملية</th><th>التفاصيل</th></tr></thead>
+      <tbody>${db.logs.slice(0, 300).map(l => `
+        <tr>
+          <td data-label="التوقيت">${esc(l.at)}</td>
+          <td data-label="المستخدم">${esc(l.user)}</td>
+          <td data-label="العملية">${esc(l.action)}</td>
+          <td data-label="التفاصيل">${esc(l.detail)}</td>
+        </tr>`).join('') || '<tr><td colspan="4" class="ph">لا توجد سجلات</td></tr>'}
+      </tbody>
+    </table></div></div>`;
 }
 
 /* ==================================================================
@@ -415,7 +805,7 @@ function closeModal() {
 }
 
 function openForm(id) {
-  if (id && !isAdmin()) return;
+  if (!can(id ? 'members.edit' : 'members.add')) return;
   const m = id ? db.members.find(x => x.id === id) : null;
   if (id && !m) return;
 
@@ -435,11 +825,17 @@ function openForm(id) {
     <div class="modal-box">
       <button class="x" data-act="close">✕</button>
       <h2>${id ? 'تعديل بيانات العضو' : 'إضافة عضو جديد'}</h2>
+      ${can('members.scan') ? `
+        <div class="scanbar">
+          <button type="button" class="btn sec sm" data-act="scan">📷 قراءة الرقم والاسم من البطاقة</button>
+          <input type="file" id="scanFile" accept="image/*" hidden>
+          <small>راجع البيانات بعد القراءة قبل الحفظ</small>
+        </div>` : ''}
       <form id="mForm" class="fgrid" novalidate>
         <label>رقم العضوية<input name="membershipNo" value="${v('membershipNo')}" required></label>
         <label class="wide">الاسم رباعي<input name="name" value="${v('name')}" required></label>
         <label>الرقم القومي (14 رقم)<input name="nid" value="${v('nid')}" maxlength="14" inputmode="numeric" dir="ltr" required></label>
-        <label>تاريخ الميلاد<input type="date" name="birth" value="${v('birth')}" required></label>
+        <label>تاريخ الميلاد <small>(تلقائي من الرقم القومي)</small><input type="date" name="birth" value="${v('birth')}" readonly></label>
         <label>المحافظة<select name="gov">${sel(GOVS, m?.gov)}</select></label>
         <label>رقم الموبايل (11 رقم)<input name="phone" value="${v('phone')}" maxlength="11" inputmode="numeric" dir="ltr" required></label>
         <label>المؤهل الدراسي<input name="qualification" value="${v('qualification')}"></label>
@@ -447,6 +843,7 @@ function openForm(id) {
         <label>الشياخة / الأمانة<select name="shiakha" required><option value="">اختر...</option>${sel(db.shiakhat, m?.shiakha)}</select></label>
         <label>النقابة <small>(فارغ = لا)</small><input name="union" value="${v('union')}"></label>
         <label>النادي <small>(فارغ = لا)</small><input name="club" value="${v('club')}"></label>
+        <label class="wide">العنوان بالكامل<textarea name="address" rows="2">${v('address')}</textarea></label>
       </form>
       <div class="uploads">${DOC_TYPES.map(up).join('')}</div>
       <div class="foot">
@@ -461,8 +858,8 @@ function validate(d, editId) {
   if (db.members.some(m => m.membershipNo === d.membershipNo && m.id !== editId)) return 'رقم العضوية مسجل مسبقاً';
   if (d.name.split(' ').length < 4) return 'الاسم يجب أن يكون رباعياً';
   if (!/^\d{14}$/.test(d.nid)) return 'الرقم القومي يجب أن يكون 14 رقماً';
+  if (!birthFromNid(d.nid)) return 'الرقم القومي غير صالح (لا يمكن استخراج تاريخ الميلاد)';
   if (db.members.some(m => m.nid === d.nid && m.id !== editId)) return 'الرقم القومي مسجل مسبقاً';
-  if (!d.birth) return 'تاريخ الميلاد مطلوب';
   if (!/^01[0-9]{9}$/.test(d.phone)) return 'رقم الموبايل يجب أن يكون 11 رقماً ويبدأ بـ 01';
   if (!d.shiakha) return 'اختر الشياخة / الأمانة';
   return '';
@@ -471,18 +868,20 @@ function validate(d, editId) {
 async function saveMember(e) {
   e.preventDefault();
   const f = Object.fromEntries(new FormData(e.target));
+  const nid = toLatin(f.nid).trim();
   const data = {
     membershipNo: toLatin(f.membershipNo).trim(),
     name: f.name.trim().replace(/\s+/g, ' '),
-    nid: toLatin(f.nid).trim(),
-    birth: f.birth,
+    nid,
+    birth: birthFromNid(nid),
     gov: f.gov,
     phone: toLatin(f.phone).trim(),
     qualification: f.qualification.trim(),
     party: f.party.trim(),
     shiakha: f.shiakha,
     union: val(f.union),
-    club: val(f.club)
+    club: val(f.club),
+    address: f.address.trim()
   };
 
   const err = validate(data, editingId);
@@ -503,15 +902,17 @@ async function saveMember(e) {
 
   await persistLocal();
   const ok = await saveMemberRemote(rec);
+  if (ok) unqueue(rec.id); else queue('save', rec.id);
   await log(i >= 0 ? 'تعديل بيانات عضو' : 'إضافة عضو', rec.name + ' - ' + rec.membershipNo);
   closeModal();
-  render();
-  toast(ok ? 'تم الحفظ في الشيت ✓' : 'تم الحفظ محلياً - بدون اتصال', ok);
+  renderAll();
+  toast(ok ? 'تم الحفظ في الشيت ✓' : 'تم الحفظ محلياً - هيتزامن تلقائياً', ok);
 }
 
 function openCard(id) {
   const m = db.members.find(x => x.id === id);
   if (!m) return;
+  const rows = Object.keys(FIELD_LABELS).filter(k => k !== 'name' && canField(k));
 
   const img = (src, t) => `
     <div class="doc">
@@ -519,112 +920,266 @@ function openCard(id) {
       <span>${t}</span>
     </div>`;
 
-  const rows = [
-    ['رقم العضوية', m.membershipNo], ['الرقم القومي', m.nid], ['تاريخ الميلاد', m.birth],
-    ['المحافظة', m.gov], ['رقم الموبايل', m.phone], ['المؤهل الدراسي', m.qualification],
-    ['الموقع الحزبي', m.party], ['الشياخة / الأمانة', m.shiakha], ['النقابة', m.union], ['النادي', m.club]
-  ];
-
   openModal(`
     <div class="modal-box wide">
       <button class="x" data-act="close">✕</button>
       <div class="split">
         <div class="info">
           <div class="chip">${esc(m.shiakha)}</div>
-          <h2>${esc(m.name)}</h2>
-          <dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v) || '-'}</dd></div>`).join('')}</dl>
-          ${isAdmin() ? `
-            <div class="foot">
-              <button class="btn sec sm" data-act="edit" data-id="${m.id}">✏️ تعديل</button>
-              <button class="btn sm" data-act="print" data-id="${m.id}">🖨️ طباعة</button>
-              <button class="btn danger sm" data-act="del" data-id="${m.id}">🗑️ حذف</button>
-            </div>` : ''}
+          <h2>${canField('name') ? esc(m.name) : '—'}</h2>
+          <dl>${rows.map(k => `
+            <div class="${k === 'address' ? 'wide-dd' : ''}"><dt>${FIELD_LABELS[k]}</dt><dd>${esc(m[k]) || '-'}</dd></div>`).join('')}</dl>
+          <div class="foot">
+            ${can('members.edit') ? `<button class="btn sec sm" data-act="edit" data-id="${m.id}">✏️ تعديل</button>` : ''}
+            ${can('members.print') ? `<button class="btn sm" data-act="print" data-id="${m.id}">🖨️ طباعة</button>` : ''}
+            ${can('members.delete') ? `<button class="btn danger sm" data-act="del" data-id="${m.id}">🗑️ حذف</button>` : ''}
+          </div>
         </div>
         <div class="docs">
-          ${img(m.photo, DOC_LABELS.photo)}
-          <div class="pair">${img(m.idFront, DOC_LABELS.idFront)}${img(m.idBack, DOC_LABELS.idBack)}</div>
-          ${img(m.partyCard, DOC_LABELS.partyCard)}
+          ${can('docs.view') ? `
+            ${img(m.photo, DOC_LABELS.photo)}
+            <div class="pair">${img(m.idFront, DOC_LABELS.idFront)}${img(m.idBack, DOC_LABELS.idBack)}</div>
+            ${img(m.partyCard, DOC_LABELS.partyCard)}` : '<div class="ph">لا تملك صلاحية عرض المستندات</div>'}
         </div>
       </div>
     </div>`);
 }
 
-function openLogs() {
+/* ==================================================================
+   👥 إدارة المستخدمين والصلاحيات (أدمن)
+   ================================================================== */
+function permGroup(title, keys, perms) {
+  return `
+    <fieldset class="pg">
+      <legend>${title}</legend>
+      ${keys.map(k => `
+        <label class="pchk"><input type="checkbox" form="userForm" name="${k}" ${perms[k] ? 'checked' : ''}><span>${ALL_PERMS[k]}</span></label>`).join('')}
+    </fieldset>`;
+}
+
+function openUserForm(username) {
   if (!isAdmin()) return;
+  const u = username ? db.users.find(x => x.username === username) : null;
+  const perms = u ? (u.role === 'admin' ? Object.fromEntries(Object.keys(ALL_PERMS).map(k => [k, true])) : (u.perms || {})) : DEFAULT_USER_PERMS;
+
   openModal(`
     <div class="modal-box wide">
       <button class="x" data-act="close">✕</button>
-      <h2>سجل المراقبة</h2>
-      <div class="tablewrap"><table>
-        <thead><tr><th>التوقيت</th><th>المستخدم</th><th>العملية</th><th>التفاصيل</th></tr></thead>
-        <tbody>${db.logs.slice(0, 300).map(l => `
-          <tr>
-            <td data-label="التوقيت">${esc(l.at)}</td>
-            <td data-label="المستخدم">${esc(l.user)}</td>
-            <td data-label="العملية">${esc(l.action)}</td>
-            <td data-label="التفاصيل">${esc(l.detail)}</td>
-          </tr>`).join('') || '<tr><td colspan="4" class="ph">لا توجد سجلات</td></tr>'}
-        </tbody>
-      </table></div>
-      <div class="foot"><button class="btn sec" data-act="close">إغلاق</button></div>
+      <h2>${u ? 'صلاحيات: ' + esc(u.name) : 'مستخدم جديد'}</h2>
+      <form id="userForm" class="fgrid" novalidate>
+        <label>اسم المستخدم (إنجليزي)<input name="username" value="${esc(u?.username || '')}" ${u ? 'readonly' : ''} dir="ltr" required></label>
+        <label>الاسم الظاهر<input name="name" value="${esc(u?.name || '')}" required></label>
+        <label>الدور
+          <select name="role">
+            <option value="user" ${u?.role !== 'admin' ? 'selected' : ''}>مستخدم (صلاحيات مخصصة)</option>
+            <option value="admin" ${u?.role === 'admin' ? 'selected' : ''}>أدمن (كل الصلاحيات)</option>
+          </select>
+        </label>
+        <label>كلمة المرور ${u ? '<small>(فاضية = بدون تغيير)</small>' : ''}
+          <input name="password" type="password" autocomplete="new-password" ${u ? '' : 'required'}>
+        </label>
+        <label class="pchk-row wide"><input type="checkbox" form="userForm" name="__active" ${!u || u.active ? 'checked' : ''}><span>الحساب مفعّل</span></label>
+      </form>
+      <div class="pgrid">
+        ${permGroup('الأعضاء', ['members.view', 'members.add', 'members.edit', 'members.delete', 'members.print', 'members.export', 'members.scan'], perms)}
+        ${permGroup('المستندات والإحصائيات والأدوات', ['docs.view', 'stats.view', 'backup'], perms)}
+        ${permGroup('قاعدة البيانات (الشيتات)', ['db.members', 'db.docs', 'db.users', 'db.settings', 'db.logs'], perms)}
+        ${permGroup('ظهور بيانات العضو', Object.keys(FIELD_LABELS).map(f => 'field.' + f), perms)}
+      </div>
+      <div class="foot">
+        <button class="btn" form="userForm" type="submit">💾 حفظ</button>
+        <button class="btn sec" data-act="close">إلغاء</button>
+      </div>
     </div>`);
 }
 
+async function saveUserForm(e) {
+  e.preventDefault();
+  if (!isAdmin()) return;
+  const fd = new FormData(e.target);
+  const username = String(fd.get('username') || '').trim();
+  const name = String(fd.get('name') || '').trim();
+  const role = fd.get('role') === 'admin' ? 'admin' : 'user';
+  const pw = String(fd.get('password') || '');
+  const existing = db.users.find(x => x.username === username);
+  const active = fd.has('__active');
+
+  if (!existing && !/^[A-Za-z0-9_.-]{3,30}$/.test(username)) return toast('اسم المستخدم إنجليزي من 3 إلى 30 حرف', false);
+  if (!name) return toast('الاسم الظاهر مطلوب', false);
+  if (!existing && pw.length < 6) return toast('كلمة السر 6 أحرف على الأقل', false);
+  if (pw && pw.length < 6) return toast('كلمة السر 6 أحرف على الأقل', false);
+  if (username === session.username && !active) return toast('ما تقدرش تعطّل حسابك', false);
+
+  const perms = {};
+  Object.keys(ALL_PERMS).forEach(k => { perms[k] = fd.has(k); });
+
+  const u = existing || { username, hash: '', perms: {} };
+  Object.assign(u, { name, role, active, perms });
+  if (pw) {
+    u.hash = await sha256Hex(PASS_SALT + '|' + pw);
+    u.newHash = u.hash;
+  }
+  if (!existing) db.users.push(u);
+
+  await persistLocal();
+  const ok = await saveUserRemote(u);
+  if (!ok) queue('users', '');
+  await log(existing ? 'تعديل صلاحيات مستخدم' : 'إضافة مستخدم', username);
+  closeModal();
+  renderAll();
+  toast(ok ? 'تم حفظ المستخدم ✓' : 'تم الحفظ محلياً - هيتزامن تلقائياً', ok);
+}
+
+async function toggleUser(username) {
+  if (!isAdmin()) return;
+  const u = db.users.find(x => x.username === username);
+  if (!u || u.username === session.username) return;
+  u.active = !u.active;
+  await persistLocal();
+  const ok = await saveUserRemote(u);
+  if (!ok) queue('users', '');
+  await log(u.active ? 'تفعيل مستخدم' : 'تعطيل مستخدم', u.username);
+  renderAll();
+  toast(u.active ? 'تم تفعيل الحساب' : 'تم تعطيل الحساب', ok);
+}
+
+async function saveShiakhat(list) {
+  db.shiakhat = list;
+  await persistLocal();
+  const ok = await remote({ action: 'saveSettings', list });
+  if (!ok) queue('settings', '');
+  renderAll();
+}
+
+async function addShk(e) {
+  e.preventDefault();
+  const v = $('#newShk').value.trim().replace(/\s+/g, ' ');
+  if (!v) return;
+  if (db.shiakhat.includes(v)) return toast('الاسم موجود بالفعل', false);
+  await saveShiakhat([...db.shiakhat, v]);
+  await log('إضافة شياخة', v);
+  toast('تمت الإضافة');
+}
+
+async function removeShk(i) {
+  if (!isAdmin()) return;
+  const name = db.shiakhat[i];
+  if (!confirm(`حذف "${name}" من القائمة؟ الأعضاء اللي فيها هيفضلوا محفوظين.`)) return;
+  await saveShiakhat(db.shiakhat.filter((_, k) => k !== i));
+  await log('حذف شياخة من القائمة', name);
+  toast('تم الحذف من القائمة');
+}
+
 /* ==================================================================
-   🗑️ حذف + 🖨️ طباعة (أدمن فقط)
+   🗑️ حذف + 🖨️ طباعة + 📊 Excel
    ================================================================== */
 async function delMember(id) {
-  if (!isAdmin()) return;
+  if (!can('members.delete')) return;
   const m = db.members.find(x => x.id === id);
   if (!m) return;
   if (!confirm(`حذف العضو "${m.name}" نهائياً؟`)) return;
   db.members = db.members.filter(x => x.id !== id);
   await persistLocal();
-  const ok = await deleteMemberRemote(id);
+  const ok = await remote({ action: 'deleteMember', id });
+  if (ok) unqueue(id); else queue('delete', id);
   await log('حذف عضو', m.name + ' - ' + m.membershipNo);
   closeModal();
-  render();
+  renderAll();
   toast('تم الحذف', ok);
 }
 
+// البروفايل كله في صفحة A4 واحدة (بيتصغر تلقائياً لو المحتوى كبير)
 function printTemplate(m) {
-  const rows = [
-    ['رقم العضوية', m.membershipNo], ['الاسم', m.name], ['الرقم القومي', m.nid],
-    ['تاريخ الميلاد', m.birth], ['المحافظة', m.gov], ['الموبايل', m.phone],
-    ['المؤهل', m.qualification], ['الموقع الحزبي', m.party],
-    ['الشياخة / الأمانة', m.shiakha], ['النقابة', m.union], ['النادي', m.club]
-  ];
+  const fields = Object.keys(FIELD_LABELS).filter(k => k !== 'address' && canField(k));
+  const docs = ['idFront', 'idBack', 'partyCard'].filter(k => m[k]);
   return `
-    <div class="pcard">
+    <div class="sheet"><div class="fit">
       <div class="phead">
         <img src="logo.png" alt="" onerror="this.remove()">
         <div><h2>مستقبل وطن</h2><p>بطاقة عضوية رسمية</p></div>
+        <span class="pnum">${esc(m.membershipNo)}</span>
       </div>
-      <div class="pbody">
-        ${m.photo ? `<img class="pphoto" src="${m.photo}" alt="">` : ''}
-        <table>${rows.map(([k, v]) => `<tr><th>${k}</th><td>${esc(v)}</td></tr>`).join('')}</table>
+      <div class="pmain">
+        ${m.photo ? `<img class="pphoto" src="${m.photo}" alt="">` : '<div class="pphoto empty"></div>'}
+        <table class="pt">
+          ${fields.map(k => `<tr><th>${FIELD_LABELS[k]}</th><td dir="${LTR_KEYS.includes(k) ? 'ltr' : 'rtl'}">${esc(m[k])}</td></tr>`).join('')}
+        </table>
       </div>
-      <div class="stamp">مختوم ومعتمد</div>
-    </div>`;
+      ${canField('address') ? `<div class="paddr"><b>العنوان:</b> ${esc(m.address)}</div>` : ''}
+      ${docs.length ? `<div class="pdocs">${docs.map(k => `
+        <figure><img src="${m[k]}" alt=""><figcaption>${DOC_LABELS[k]}</figcaption></figure>`).join('')}</div>` : ''}
+      <div class="pfoot">
+        <span>طُبعت بواسطة: ${esc(session.name)} · ${new Date().toLocaleDateString('ar-EG')}</span>
+        <span class="stamp">مختوم ومعتمد</span>
+      </div>
+    </div></div>`;
 }
 
 function printMember(id) {
-  if (!isAdmin()) return;
+  if (!can('members.print')) return;
   const m = db.members.find(x => x.id === id);
   if (!m) return;
-  $('#print-area').innerHTML = printTemplate(m);
+  const area = $('#print-area');
+  area.innerHTML = printTemplate(m);
+  area.classList.add('measure');
+  const sheet = area.querySelector('.sheet');
+  const fit = area.querySelector('.fit');
+  const s = Math.min(1, sheet.clientHeight / fit.scrollHeight, sheet.clientWidth / fit.scrollWidth);
+  fit.style.transform = `scale(${s})`;
+  area.classList.remove('measure');
   document.body.classList.add('print-ok');
-  log('طباعة بطاقة عضو', m.name + ' - ' + m.membershipNo);
-  setTimeout(() => window.print(), 50);
+  log('طباعة بروفايل عضو', m.name + ' - ' + m.membershipNo);
+  setTimeout(() => window.print(), 80);
 }
 window.addEventListener('afterprint', () => document.body.classList.remove('print-ok'));
 
+function exportExcel() {
+  if (!can('members.export')) return;
+  const list = filtered();
+  const cols = [...Object.keys(FIELD_LABELS), 'createdAt', 'updatedAt', 'createdBy', 'updatedBy']
+    .filter(k => canField(k) || k.startsWith('created') || k.startsWith('updated'));
+  const c = v => `<Cell><Data ss:Type="String">${esc(v)}</Data></Cell>`;
+  const rows = [
+    `<Row ss:StyleID="h">${cols.map(k => c(FIELD_LABELS[k] || (k === 'createdAt' ? 'تاريخ الإضافة' : k === 'updatedAt' ? 'آخر تعديل' : k === 'createdBy' ? 'أضيف بواسطة' : 'عُدّل بواسطة'))).join('')}</Row>`,
+    ...list.map(m => `<Row>${cols.map(k => c(m[k])).join('')}</Row>`)
+  ];
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Styles><Style ss:ID="h"><Font ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#0044CC" ss:Pattern="Solid"/><Alignment ss:Horizontal="Center"/></Style></Styles>
+<Worksheet ss:Name="الأعضاء"><Table>${rows.join('')}</Table>
+<x:WorksheetOptions><x:DisplayRightToLeft/></x:WorksheetOptions></Worksheet></Workbook>`;
+  const blob = new Blob(['\uFEFF' + xml], { type: 'application/vnd.ms-excel;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `mostakbal-watan-${new Date().toISOString().slice(0, 10)}.xls`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  log('تصدير Excel', list.length + ' عضو');
+  toast('تم تصدير الملف');
+}
+
 /* ==================================================================
-   💼 النسخ الاحتياطي المشفر (أدمن فقط)
+   💼 النسخ الاحتياطي المشفر
    ================================================================== */
+function openBackup() {
+  if (!can('backup')) return;
+  openModal(`
+    <div class="modal-box">
+      <button class="x" data-act="close">✕</button>
+      <h2>نسخ احتياطي مشفر</h2>
+      <div class="foot">
+        <button class="btn" data-act="exportBackup">⬇️ تصدير نسخة</button>
+        <label class="btn sec" for="fileImport">⬆️ استيراد نسخة</label>
+        <input type="file" id="fileImport" accept=".json" hidden>
+      </div>
+      <small class="hint">الملف مشفر بمفتاح النظام، ولا يُقرأ إلا من داخل النظام.</small>
+    </div>`);
+}
+
 async function exportBackup() {
-  if (!isAdmin()) return;
-  const blob = new Blob([JSON.stringify({ v: 3, app: 'mostakbal-watan', data: await encrypt(db) })], { type: 'application/json' });
+  if (!can('backup')) return;
+  const blob = new Blob([JSON.stringify({ v: 4, app: 'mostakbal-watan', data: await encrypt(db) })], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `mostakbal-watan-backup-${new Date().toISOString().slice(0, 10)}.json`;
@@ -635,7 +1190,7 @@ async function exportBackup() {
 }
 
 async function importBackup(file) {
-  if (!isAdmin()) return;
+  if (!can('backup')) return;
   try {
     const j = JSON.parse(await file.text());
     const d = await decrypt(j.data);
@@ -643,11 +1198,13 @@ async function importBackup(file) {
     for (const m of d.members || []) {
       const i = db.members.findIndex(x => x.id === m.id);
       if (i >= 0) db.members[i] = m; else db.members.push(m);
-      await saveMemberRemote(m);
+      const ok = await saveMemberRemote(m);
+      if (!ok) queue('save', m.id);
     }
     await persistLocal();
     await log('استيراد نسخة احتياطية', (d.members || []).length + ' عضو');
-    render();
+    closeModal();
+    renderAll();
     toast('تم الاستيراد بنجاح');
   } catch (err) {
     toast('ملف النسخة غير صالح أو تالف', false);
@@ -660,39 +1217,83 @@ async function importBackup(file) {
 const actions = {
   close: closeModal,
   logout,
+  go: d => go(d.key),
+  menu: () => toggleSide(true),
+  closeMenu: () => toggleSide(false),
   add: () => openForm(null),
   edit: d => openForm(d.id),
   view: d => openCard(d.id),
   del: d => delMember(d.id),
   print: d => printMember(d.id),
-  logs: openLogs,
-  export: exportBackup,
-  sync: async () => { await loadData(); render(); toast('تمت المزامنة'); },
-  filter: d => { activeShk = activeShk === d.v ? '' : d.v; render(); },
+  export: exportExcel,
+  backup: openBackup,
+  exportBackup,
+  sync: async () => { await loadData(); renderAll(); toast('تمت المزامنة'); },
+  filter: d => { filters.shk = filters.shk === d.v ? '' : d.v; renderAll(); },
   zoom: d => {
     $('#lightbox').innerHTML = `<img src="${d.src}" alt="">`;
     $('#lightbox').hidden = false;
-  }
+  },
+  scan: () => $('#scanFile').click(),
+  newUser: () => openUserForm(null),
+  editUser: d => openUserForm(d.u),
+  toggleUser: d => toggleUser(d.u),
+  rmShk: d => removeShk(Number(d.i))
 };
 
 document.addEventListener('click', e => {
   if (e.target.id === 'modal') return closeModal();
   if (e.target.id === 'lightbox') { $('#lightbox').hidden = true; return; }
   const btn = e.target.closest('[data-act]');
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const fn = actions[btn.dataset.act];
   if (fn) fn(btn.dataset);
 });
 
-document.addEventListener('input', e => { if (e.target.id === 'q') render(); });
+document.addEventListener('input', e => {
+  const t = e.target;
+  if (t.id === 'q') { filters.q = t.value; renderMembersOnly(); return; }
+  if (t.name === 'nid' && t.form?.id === 'mForm') {
+    t.form.elements.birth.value = birthFromNid(toLatin(t.value).trim());
+  }
+});
+
+function renderMembersOnly() {
+  if (view.type === 'home' || view.type === 'shk') {
+    renderMembers($('#main'));
+    renderHead();
+  }
+}
 
 document.addEventListener('change', async e => {
   const t = e.target;
+  if (t.id === 'fMonth') { filters.month = t.value; renderMembersOnly(); return; }
+  if (t.id === 'fYear') { filters.year = t.value; renderMembersOnly(); return; }
   if (t.id === 'fileImport') {
     const f = t.files[0];
     if (f) await importBackup(f);
     t.value = '';
-  } else if (t.dataset.up) {
+    return;
+  }
+  if (t.id === 'scanFile') {
+    const f = t.files[0];
+    t.value = '';
+    if (!f) return;
+    try {
+      const { nid, name } = await scanIdFile(f);
+      const fm = $('#mForm');
+      if (nid) {
+        fm.elements.nid.value = nid;
+        fm.elements.birth.value = birthFromNid(nid);
+      }
+      if (name) fm.elements.name.value = name;
+      toast(nid ? 'تمت القراءة - راجع البيانات قبل الحفظ' : 'لم يتم العثور على رقم قومي واضح', !!nid);
+    } catch (err) {
+      toast('تعذر قراءة الصورة، جرّب صورة أوضح', false);
+    }
+    return;
+  }
+  if (t.dataset.up) {
     const f = t.files[0];
     if (!f) return;
     try {
@@ -706,25 +1307,33 @@ document.addEventListener('change', async e => {
 });
 
 document.addEventListener('submit', e => {
-  if (e.target.id === 'mForm') saveMember(e);
+  const id = e.target.id;
+  if (id === 'mForm') saveMember(e);
+  else if (id === 'userForm') saveUserForm(e);
+  else if (id === 'shkForm') addShk(e);
 });
 
 $('#loginForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const user = await login($('#lu').value.trim(), $('#lp').value).catch(() => null);
-  if (!user) return toast('بيانات الدخول غير صحيحة أو لا يوجد اتصال', false);
-  session = { username: user.username, role: user.role, name: user.name };
+  const res = await login($('#lu').value.trim(), $('#lp').value).catch(() => null);
+  if (!res) return toast('بيانات الدخول غير صحيحة أو لا يوجد بيانات بعد - تأكد من الاتصال', false);
+  if (res.disabled) return toast('الحساب معطّل - تواصل مع الأدمن', false);
+  const u = res.user;
+  session = { username: u.username, role: u.role, name: u.name, perms: u.perms };
   await log('تسجيل دخول');
   enterApp();
 });
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closeModal();
+  if (e.key === 'Escape') { closeModal(); toggleSide(false); }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p' && !document.body.classList.contains('print-ok')) {
     e.preventDefault();
     toast('غير مصرح بطباعة هذه الصفحة من المتصفح', false);
   }
 });
+
+window.addEventListener('online', () => { if (db.pending.length) syncPending().then(() => renderAll()); });
+setInterval(() => { if (session && db.pending.length) syncPending().then(() => renderSide()); }, 60000);
 
 /* ==================================================================
    🚀 التشغيل

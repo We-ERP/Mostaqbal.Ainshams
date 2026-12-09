@@ -33,33 +33,33 @@
 </section>
 
 <!-- التطبيق -->
-<main id="app" class="wrap" hidden>
-  <header class="top">
-    <div class="brand">
-      <div class="logo-chip">
-        <img src="logo.png" alt="" onerror="this.parentElement.hidden=true">
-      </div>
-      <div>
-        <h1>مستقبل وطن</h1>
-        <small>نظام إدارة الأعضاء</small>
-      </div>
-    </div>
-    <span class="role" id="roleBadge"></span>
-    <span class="sync" id="sync">...</span>
-    <button class="btn sec sm" data-act="logout">خروج</button>
-  </header>
+<div id="app" class="app" hidden>
+  <aside id="side" class="side"></aside>
+  <div id="scrim" class="scrim" data-act="closeMenu" hidden></div>
 
-  <div class="toolbar">
-    <div class="search">
-      <input id="q" type="search" placeholder="ابحث بالاسم أو الرقم القومي أو رقم العضوية" autocomplete="off">
-    </div>
-    <div class="tools" id="tools"></div>
+  <div class="content">
+    <header class="top">
+      <button class="btn sec sm menu" data-act="menu" aria-label="القائمة">☰</button>
+      <div class="brand">
+        <div class="logo-chip">
+          <img src="logo.png" alt="" onerror="this.parentElement.hidden=true">
+        </div>
+        <div>
+          <h1>مستقبل وطن</h1>
+          <small>نظام إدارة الأعضاء</small>
+        </div>
+      </div>
+      <span class="role" id="roleBadge"></span>
+      <span class="sync" id="sync">...</span>
+      <button class="btn sec sm" data-act="logout">خروج</button>
+    </header>
+
+    <div id="pageHead"></div>
+    <div id="toolbar" class="toolbar"></div>
+    <section id="stats" class="stats"></section>
+    <section id="main"></section>
   </div>
-
-  <section id="stats" class="stats"></section>
-  <section id="adminView"></section>
-  <section id="userView"></section>
-</main>
+</div>
 
 <div id="modal" class="overlay" hidden></div>
 <div id="lightbox" class="overlay lightbox" hidden></div>
