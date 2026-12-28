@@ -79,7 +79,7 @@ const PERM_FOR_VIEW = { home: 'members.view', docs: 'db.docs', users: 'db.users'
 /* ==================================================================
    🧩 الحالة
    ================================================================== */
-let db = { members: [], users: [], shiakhat: DEFAULT_SHIAKHAT, logs: [], pending: [] };
+let db = { members: [], users: [], shiakhat: DEFAULT_SHIAKHAT, logs: [], pending: [], hashes: {} };
 let session = null;
 let view = { type: 'home' };
 let filters = { q: '', shk: '', month: '', year: '' };
@@ -291,6 +291,7 @@ async function getJson(query) {
 }
 
 async function callApi(body) {
+  if (session && body.action !== 'login') body.auth = { username: session.username, hash: session.hash };
   const res = await fetch(API_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -307,6 +308,10 @@ async function remote(body) {
     setSync('متصل');
     return true;
   } catch (e) {
+    if (e.message === 'unauthorized' && session) {
+      // الباسورد اتغير أو الحساب اتعطل: نقفل الجلسة
+      setTimeout(() => { toast('انتهت الجلسة - سجل دخول تاني', false); logout(); }, 0);
+    }
     setSync('بدون اتصال');
     return false;
   }
@@ -406,7 +411,7 @@ async function loadRemote() {
   const members = await Promise.all((j.members || []).map(decodeMember));
   const users = (j.users || []).map(u => ({
     username: String(u.username),
-    hash: String(u.passwordHash),
+    hash: '',
     role: String(u.role || 'user'),
     name: String(u.name || ''),
     active: String(u.active).toUpperCase() !== 'FALSE',
@@ -488,6 +493,7 @@ async function loadCache() {
   db.members = db.members || [];
   db.users = db.users || [];
   db.logs = db.logs || [];
+  db.hashes = db.hashes || {};
   setSync('محلي');
 }
 
@@ -509,7 +515,7 @@ async function syncRemote() {
       if (localById[id] && !members.some(m => m.id === id)) members.push(localById[id]);
     }
 
-    db = { ...fresh, members, pending: pend };
+    db = { ...fresh, members, pending: pend, hashes: local.hashes || {} };
     if (pend.some(p => p.op === 'users')) db.users = local.users;
     if (pend.some(p => p.op === 'settings')) db.shiakhat = local.shiakhat;
     await persistLocal();
@@ -548,19 +554,27 @@ async function log(action, detail = '') {
    🔑 الدخول والخروج واستعادة الجلسة بعد التحديث
    ================================================================== */
 async function login(uname, pass) {
-  const u = db.users.find(x => x.username === uname);
-  if (!u) return null;
   const hash = await sha256Hex(PASS_SALT + '|' + pass);
-  if (u.hash !== hash) return null;
-  if (!u.active) return { disabled: true };
-  return { user: u };
+  try {
+    const j = await callApi({ action: 'login', username: uname, hash });
+    db.hashes = { ...(db.hashes || {}), [j.user.username]: hash };
+    return { user: { ...j.user, hash } };
+  } catch (e) {
+    if (e.message === 'bad credentials') return null;
+    if (e.message === 'disabled') return { disabled: true };
+    // مفيش نت: نتحقق من الكاش المحلي
+    const u = db.users.find(x => x.username === uname);
+    if (!u || !db.hashes[uname] || db.hashes[uname] !== hash) return null;
+    if (!u.active) return { disabled: true };
+    return { user: { ...u, hash } };
+  }
 }
 
 function saveNav() {
   if (!session) return;
   try {
     sessionStorage.setItem(NAV_KEY, JSON.stringify({
-      u: session.username, view, filters, y: Math.round(window.scrollY)
+      u: session.username, h: session.hash, view, filters, y: Math.round(window.scrollY)
     }));
   } catch (e) { /* تجاهل */ }
 }
@@ -572,10 +586,10 @@ function readNav() {
 // بعد التحديث: نرجع لنفس الحساب ونفس الصفحة ونفس مكان السكرول
 function restoreSession() {
   const nav = readNav();
-  if (!nav) return false;
+  if (!nav || !nav.h) return false;
   const u = db.users.find(x => x.username === nav.u && x.active);
   if (!u) return false;
-  session = { username: u.username, role: u.role, name: u.name, perms: u.perms };
+  session = { username: u.username, role: u.role, name: u.name, perms: u.perms, hash: nav.h };
   view = (nav.view && VIEW_TYPES.includes(nav.view.type)) ? nav.view : { type: 'home' };
   filters = { ...filters, ...(nav.filters || {}) };
   enterApp();
@@ -610,7 +624,7 @@ function refreshSession() {
     logout();
     return;
   }
-  session = { username: u.username, role: u.role, name: u.name, perms: u.perms };
+  session = { username: u.username, role: u.role, name: u.name, perms: u.perms, hash: session.hash };
 }
 
 function applyRole() {
@@ -636,6 +650,7 @@ function navGroups() {
 
   const tools = [];
   if (can('members.export')) tools.push({ key: 'export', action: true, icon: '📊', label: 'تصدير Excel', color: '#059669' });
+  if (isAdmin()) tools.push({ key: 'import', action: true, icon: '📥', label: 'استيراد أعضاء من شيت', color: '#0891B2' });
   if (can('backup')) tools.push({ key: 'backup', action: true, icon: '💾', label: 'نسخ احتياطي / استيراد', color: '#0EA5E9' });
   if (tools.length) groups.push({ title: 'أدوات', items: tools });
   return groups;
@@ -748,16 +763,16 @@ function renderToolbar() {
 function renderStats() {
   const el = $('#stats');
   if (!(view.type === 'home' && can('stats.view'))) { el.innerHTML = ''; return; }
-  const icons = ['🏛️', '🏢', '🏬', '🏫', '🏥', '🏦', '🕌', '⛪'];
+  const cnt = {};
+  db.members.forEach(m => { cnt[m.shiakha] = (cnt[m.shiakha] || 0) + 1; });
   el.innerHTML = `
-    <div class="stat total ${filters.shk ? '' : 'on'}" data-act="filter" data-v="">
-      <span>إجمالي الأعضاء</span><b>${db.members.length}</b>
-    </div>
-    ${db.shiakhat.map((s, i) => `
-      <div class="stat ${filters.shk === s ? 'on' : ''}" data-act="filter" data-v="${esc(s)}">
-        <span>${icons[i % icons.length]} ${esc(s)}</span>
-        <b>${db.members.filter(m => m.shiakha === s).length}</b>
-      </div>`).join('')}`;
+    <div class="stat-bar" aria-label="تصفية حسب الشياخة">
+      <button class="pill ${filters.shk ? '' : 'on'}" data-act="filter" data-v="">الكل <b>${db.members.length}</b></button>
+      ${db.shiakhat.map((s, i) => `
+        <button class="pill ${filters.shk === s ? 'on' : ''}" style="--c:${SHEET_COLORS[i % SHEET_COLORS.length]}" data-act="filter" data-v="${esc(s)}">
+          ${esc(s)} <b>${cnt[s] || 0}</b>
+        </button>`).join('')}
+    </div>`;
 }
 
 function renderMain() {
@@ -1150,6 +1165,8 @@ async function saveUserForm(e) {
   if (pw) {
     u.hash = await sha256Hex(PASS_SALT + '|' + pw);
     u.newHash = u.hash;
+    db.hashes = { ...(db.hashes || {}), [username]: u.hash };   // للدخول بدون نت
+    if (username === session.username) session.hash = u.hash;  // عشان الكتابات بعد كده متتقفلش
   }
   if (!existing) db.users.push(u);
 
@@ -1360,6 +1377,203 @@ async function importBackup(file) {
 }
 
 /* ==================================================================
+   📥 استيراد أعضاء من شيت خارجي (أدمن) - مرة واحدة، ويتضافوا على الموجود
+   ================================================================== */
+const IMP_FIELDS = [
+  ['membershipNo', 'رقم العضوية', ['رقم العضوية', 'عضوية', 'membershipno', 'membership', 'رقم العضويه']],
+  ['name', 'الاسم رباعي', ['الاسم', 'اسم', 'name', 'fullname']],
+  ['nid', 'الرقم القومي', ['الرقم القومي', 'الرقم القومى', 'القومي', 'nid', 'national', 'رقم قومي']],
+  ['gov', 'المحافظة', ['المحافظة', 'محافظة', 'gov', 'governorate']],
+  ['phone', 'الموبايل', ['الموبايل', 'موبايل', 'المحمول', 'الهاتف', 'تليفون', 'phone', 'mobile']],
+  ['qualification', 'المؤهل الدراسي', ['المؤهل', 'qualification']],
+  ['party', 'الموقع الحزبي', ['الموقع الحزبي', 'الحزبي', 'party']],
+  ['shiakha', 'الشياخة / الأمانة', ['الشياخة', 'الامانة', 'شياخة', 'shiakha']],
+  ['union', 'النقابة', ['النقابة', 'union']],
+  ['club', 'النادي', ['النادي', 'club']],
+  ['address', 'العنوان', ['العنوان', 'address']]
+];
+let imp = null;   // { headers, rows, tabs, sheetId, tab, map, defShk, result }
+
+const normH = s => String(s ?? '').toLowerCase().replace(/[\s\-_.]/g, '')
+  .replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه');
+
+function guessCol(headers, syns) {
+  const H = headers.map(normH);
+  for (const s of syns.map(normH)) {
+    const i = H.findIndex(h => h && (h === s || h.includes(s)));
+    if (i >= 0) return i;
+  }
+  return -1;
+}
+
+function openImport() {
+  if (!isAdmin()) return;
+  imp = { headers: [], rows: [], tabs: [], sheetId: '', tab: '', map: {}, defShk: db.shiakhat[0] || '', result: null };
+  renderImport();
+}
+
+function renderImport() {
+  if (!imp.rows.length) {
+    openModal(`
+      <div class="modal-box">
+        <button class="x" data-act="close">✕</button>
+        <h2>📥 استيراد أعضاء من شيت خارجي</h2>
+        <p class="hint">لازم الشيت يكون متشارك مع حساب صاحب مشروع الـ Apps Script (بصلاحية عرض على الأقل).
+          الصور مش بتتستورد، بتضيفها بعدين من بطاقة العضو.</p>
+        <label style="margin-top:14px">رابط الشيت أو الـ ID
+          <input id="impId" value="${esc(imp.sheetId)}" dir="ltr" autocomplete="off"></label>
+        <label style="margin-top:10px">اسم التبويب <small>(فاضي = أول تبويب)</small>
+          <input id="impTab" value="${esc(imp.tab)}" autocomplete="off"></label>
+        <div class="foot">
+          <button class="btn" data-act="impRead">📖 قراءة الشيت</button>
+          <button class="btn sec" data-act="close">إلغاء</button>
+        </div>
+      </div>`);
+    return;
+  }
+  openModal(`
+    <div class="modal-box wide">
+      <button class="x" data-act="close">✕</button>
+      <h2>📥 تحديد الأعمدة</h2>
+      <p class="hint">عدد الصفوف في الشيت: <b>${imp.rows.length}</b>. اختار العمود المقابل لكل حقل.</p>
+      <div class="fgrid" style="margin-top:12px">
+        ${IMP_FIELDS.map(([k, label]) => `
+          <label>${label}
+            <select data-map="${k}">
+              <option value="">— مش موجود —</option>
+              ${imp.headers.map((h, i) => `<option value="${i}" ${imp.map[k] === i ? 'selected' : ''}>${esc(h) || 'عمود ' + (i + 1)}</option>`).join('')}
+            </select>
+          </label>`).join('')}
+        <label class="wide">الشياخة الافتراضية <small>(لو الصف فاضي أو اسمه مش متعرف)</small>
+          <select id="impDef">${db.shiakhat.map(s => `<option ${s === imp.defShk ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+        </label>
+      </div>
+      <div class="foot">
+        <button class="btn" data-act="impPreview">🔍 فحص البيانات</button>
+        <button class="btn sec" data-act="impBack">رجوع</button>
+      </div>
+      <div id="impResult"></div>
+    </div>`);
+}
+
+async function impRead() {
+  const sheetId = $('#impId').value.trim();
+  const tab = $('#impTab').value.trim();
+  if (!sheetId) return toast('حط رابط الشيت أو الـ ID', false);
+  toast('جارٍ قراءة الشيت...');
+  try {
+    const j = await callApi({ action: 'readSource', sheetId, tab });
+    imp = { headers: j.headers, rows: j.rows, tabs: j.tabs, sheetId, tab, map: {}, defShk: db.shiakhat[0] || '', result: null };
+    IMP_FIELDS.forEach(([k, , syns]) => {
+      const i = guessCol(imp.headers, syns);
+      if (i >= 0) imp.map[k] = i;
+    });
+    if (!imp.rows.length) return toast('الشيت فاضي', false);
+    renderImport();
+  } catch (e) {
+    toast('تعذرت قراءة الشيت: ' + (e.message === 'forbidden' ? 'الحساب ده مش أدمن' : e.message), false);
+  }
+}
+
+function prepareImport() {
+  const get = (r, k) => imp.map[k] === undefined ? '' : String(r[imp.map[k]] ?? '').trim();
+  const nidsDb = new Set(db.members.map(m => m.nid));
+  const nosDb = new Set(db.members.map(m => String(m.membershipNo)));
+  const seenN = new Set(), seenNo = new Set();
+  const out = { ok: [], dup: 0, bad: [] };
+  const now = new Date().toISOString();
+
+  imp.rows.forEach((r, idx) => {
+    const line = idx + 2;
+    const nid = toLatin(get(r, 'nid')).replace(/\D/g, '');
+    const no = toLatin(get(r, 'membershipNo')).replace(/\s+/g, '');
+    const name = get(r, 'name').replace(/\s+/g, ' ');
+    let phone = toLatin(get(r, 'phone')).replace(/\D/g, '');
+    if (phone.length === 10 && phone[0] === '1') phone = '0' + phone;   // Sheets بيشيل الصفر من الأرقام
+    if (!nid && !no && !name) return;                                     // صف فاضي
+
+    const errs = [];
+    if (!no) errs.push('رقم العضوية');
+    if (name.split(' ').length < 4) errs.push('الاسم (لازم رباعي)');
+    if (!birthFromNid(nid)) errs.push('الرقم القومي');
+    if (!/^01[0-9]{9}$/.test(phone)) errs.push('الموبايل');
+    const shiakha = db.shiakhat.find(s => normH(s) === normH(get(r, 'shiakha'))) || imp.defShk;
+    if (!shiakha) errs.push('الشياخة');
+    if (errs.length) { out.bad.push({ line, why: 'ناقص أو غلط: ' + errs.join('، ') }); return; }
+
+    if (nidsDb.has(nid) || nosDb.has(no) || seenN.has(nid) || seenNo.has(no)) { out.dup++; return; }
+    seenN.add(nid); seenNo.add(no);
+
+    const govSheet = get(r, 'gov');
+    out.ok.push({
+      id: uid(),
+      membershipNo: no,
+      name,
+      nid,
+      birth: birthFromNid(nid),
+      gov: GOVS.includes(govSheet) ? govSheet : (govFromNid(nid) || GOVS[0]),
+      phone,
+      qualification: get(r, 'qualification'),
+      party: get(r, 'party'),
+      shiakha,
+      union: val(get(r, 'union')),
+      club: val(get(r, 'club')),
+      address: get(r, 'address'),
+      createdAt: now,
+      updatedAt: now,
+      createdBy: session.username,
+      updatedBy: session.username
+    });
+  });
+  return out;
+}
+
+function impPreview() {
+  imp.map = {};
+  document.querySelectorAll('[data-map]').forEach(s => { if (s.value !== '') imp.map[s.dataset.map] = Number(s.value); });
+  imp.defShk = $('#impDef').value;
+  if (imp.map.membershipNo === undefined || imp.map.name === undefined || imp.map.nid === undefined) {
+    return toast('لازم تحدد أعمدة: رقم العضوية والاسم والرقم القومي', false);
+  }
+  imp.result = prepareImport();
+  const r = imp.result;
+  $('#impResult').innerHTML = `
+    <div class="imp-sum">
+      <span class="tag ok">✅ جاهز: ${r.ok.length}</span>
+      <span class="tag warn">♻️ مكرر (موجود قبل كده): ${r.dup}</span>
+      <span class="tag off">❌ غلط أو ناقص: ${r.bad.length}</span>
+    </div>
+    ${r.bad.length ? `<ul class="imp-bad">${r.bad.slice(0, 15).map(b => `<li>صف ${b.line}: ${esc(b.why)}</li>`).join('')}${r.bad.length > 15 ? `<li>وغيرهم ${r.bad.length - 15}...</li>` : ''}</ul>` : ''}
+    <div class="foot">
+      <button class="btn" data-act="impRun" ${r.ok.length ? '' : 'disabled'}>📥 استيراد ${r.ok.length} عضو</button>
+    </div>`;
+}
+
+async function impRun() {
+  const list = imp?.result?.ok || [];
+  if (!list.length) return;
+  if (!confirm(`هيتم إضافة ${list.length} عضو جديد (المكرر مش هيتكرر). متابعة؟`)) return;
+  const out = $('#impResult');
+  let failed = 0;
+  for (let i = 0; i < list.length; i++) {
+    const rec = list[i];
+    db.members.push(rec);
+    const ok = await saveMemberRemote(rec);
+    if (!ok) { queue('save', rec.id); failed++; }
+    if ((i + 1) % 10 === 0 || i === list.length - 1) {
+      out.innerHTML = `<div class="imp-prog">⏳ ${i + 1} من ${list.length}${failed ? ` · ${failed} هيتزامنوا لاحقاً` : ''}</div>`;
+      await persistLocal();
+    }
+  }
+  await persistLocal();
+  await log('استيراد أعضاء من شيت خارجي', `${list.length - failed} تمت، ${failed} معلقة، ${imp.result.dup} مكرر اتخطى`);
+  imp = null;
+  closeModal();
+  renderAll();
+  toast(failed ? `تم الاستيراد - ${failed} عضو هيتزامنوا تلقائياً` : `تم استيراد ${list.length} عضو ✓`, !failed);
+}
+
+/* ==================================================================
    🎛️ الأحداث
    ================================================================== */
 const actions = {
@@ -1375,6 +1589,11 @@ const actions = {
   print: d => printMember(d.id),
   export: exportExcel,
   backup: openBackup,
+  import: openImport,
+  impRead,
+  impPreview,
+  impBack: () => { imp.rows = []; renderImport(); },
+  impRun,
   exportBackup,
   sync: async () => { await syncRemote(); refreshViews(); toast('تمت المزامنة'); },
   filter: d => { filters.shk = filters.shk === d.v ? '' : d.v; renderAll(); },
@@ -1474,7 +1693,7 @@ $('#loginForm').addEventListener('submit', async e => {
   if (!res) return toast('بيانات الدخول غير صحيحة، أو البيانات لسه بتتحمل', false);
   if (res.disabled) return toast('الحساب معطّل - تواصل مع الأدمن', false);
   const u = res.user;
-  session = { username: u.username, role: u.role, name: u.name, perms: u.perms };
+  session = { username: u.username, role: u.role, name: u.name, perms: u.perms, hash: u.hash };
   view = { type: 'home' };
   await log('تسجيل دخول');
   enterApp();

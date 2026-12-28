@@ -614,3 +614,36 @@ dd { font-weight: 700; font-size: 15px; overflow-wrap: anywhere; margin-top: 2px
   .uploads { grid-template-columns: minmax(0, 1fr); }
   .top-meta .btn { padding: 8px 12px; }
 }
+
+/* ==================================================================
+   v6: شريط الشياخات الأفقي + الاستيراد
+   ================================================================== */
+.stats { display: block; margin-bottom: 12px; }
+.stats:empty { display: none; }
+.stat-bar {
+  display: flex; gap: 8px;
+  overflow-x: auto; -webkit-overflow-scrolling: touch;
+  padding: 4px 2px 10px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+}
+.pill {
+  flex: 0 0 auto; scroll-snap-align: start;
+  display: inline-flex; align-items: center; gap: 8px;
+  border: 2px solid var(--c, #B9CBEA); background: #fff; color: var(--navy);
+  border-radius: 999px; padding: 8px 14px;
+  font: 700 13px 'Cairo', Tahoma, sans-serif; white-space: nowrap; cursor: pointer;
+  box-shadow: 0 3px 0 #D6E0F2; transition: transform .08s, box-shadow .08s;
+  -webkit-tap-highlight-color: transparent;
+}
+.pill:active { transform: translateY(3px); box-shadow: 0 0 0 #D6E0F2; }
+.pill b {
+  background: #EEF3FB; color: var(--blue);
+  border-radius: 999px; padding: 1px 8px; font-size: 12px; font-weight: 800;
+}
+.pill.on { background: var(--c, var(--blue)); border-color: var(--c, var(--blue)); color: #fff; box-shadow: 0 3px 0 rgba(0, 0, 0, .25); }
+.pill.on b { background: rgba(255, 255, 255, .25); color: #fff; }
+.tag.warn { background: #FFF7E6; color: #B25E09; }
+.imp-sum { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.imp-bad { margin-top: 10px; padding-inline-start: 18px; color: var(--muted); font-size: 13px; line-height: 1.8; }
+.imp-prog { margin-top: 14px; font-weight: 800; color: var(--blue); }
