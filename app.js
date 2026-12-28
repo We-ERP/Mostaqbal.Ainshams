@@ -1406,9 +1406,23 @@ function guessCol(headers, syns) {
   return -1;
 }
 
+let xlsxReady = null;
+function loadXlsx() {
+  if (window.XLSX) return Promise.resolve();
+  if (xlsxReady) return xlsxReady;
+  xlsxReady = new Promise((res, rej) => {
+    const sc = document.createElement('script');
+    sc.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+    sc.onload = res;
+    sc.onerror = () => { xlsxReady = null; rej(new Error('xlsx')); };
+    document.head.appendChild(sc);
+  });
+  return xlsxReady;
+}
+
 function openImport() {
   if (!isAdmin()) return;
-  imp = { headers: [], rows: [], tabs: [], sheetId: '', tab: '', map: {}, defShk: db.shiakhat[0] || '', result: null };
+  imp = { headers: [], rows: [], fileName: '', wb: null, sheetNames: [], sheet: '', map: {}, defShk: db.shiakhat[0] || '', result: null };
   renderImport();
 }
 
@@ -1417,17 +1431,17 @@ function renderImport() {
     openModal(`
       <div class="modal-box">
         <button class="x" data-act="close">✕</button>
-        <h2>📥 استيراد أعضاء من شيت خارجي</h2>
-        <p class="hint">لازم الشيت يكون متشارك مع حساب صاحب مشروع الـ Apps Script (بصلاحية عرض على الأقل).
-          الصور مش بتتستورد، بتضيفها بعدين من بطاقة العضو.</p>
-        <label style="margin-top:14px">رابط الشيت أو الـ ID
-          <input id="impId" value="${esc(imp.sheetId)}" dir="ltr" autocomplete="off"></label>
-        <label style="margin-top:10px">اسم التبويب <small>(فاضي = أول تبويب)</small>
-          <input id="impTab" value="${esc(imp.tab)}" autocomplete="off"></label>
-        <div class="foot">
-          <button class="btn" data-act="impRead">📖 قراءة الشيت</button>
-          <button class="btn sec" data-act="close">إلغاء</button>
-        </div>
+        <h2>📥 استيراد أعضاء من ملف</h2>
+        <p class="hint">اختار ملف Excel (.xlsx أو .xls) أو CSV من جهازك. الصور مش بتتستورد، بتضيفها بعدين من بطاقة العضو.</p>
+        <label style="margin-top:14px">الملف
+          <input type="file" id="impFile" accept=".xlsx,.xls,.csv">
+        </label>
+        ${imp.sheetNames.length > 1 ? `
+          <label style="margin-top:10px">اختار التبويب
+            <select id="impSheet">${imp.sheetNames.map(n => `<option ${n === imp.sheet ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
+          </label>
+          <div class="foot"><button class="btn" data-act="impTake">📖 قراءة التبويب</button></div>` : ''}
+        <div class="foot"><button class="btn sec" data-act="close">إلغاء</button></div>
       </div>`);
     return;
   }
@@ -1435,7 +1449,7 @@ function renderImport() {
     <div class="modal-box wide">
       <button class="x" data-act="close">✕</button>
       <h2>📥 تحديد الأعمدة</h2>
-      <p class="hint">عدد الصفوف في الشيت: <b>${imp.rows.length}</b>. اختار العمود المقابل لكل حقل.</p>
+      <p class="hint">الملف: <b>${esc(imp.fileName)}</b> · التبويب: <b>${esc(imp.sheet)}</b> · عدد الصفوف: <b>${imp.rows.length}</b>. اختار العمود المقابل لكل حقل.</p>
       <div class="fgrid" style="margin-top:12px">
         ${IMP_FIELDS.map(([k, label]) => `
           <label>${label}
@@ -1456,23 +1470,39 @@ function renderImport() {
     </div>`);
 }
 
-async function impRead() {
-  const sheetId = $('#impId').value.trim();
-  const tab = $('#impTab').value.trim();
-  if (!sheetId) return toast('حط رابط الشيت أو الـ ID', false);
-  toast('جارٍ قراءة الشيت...');
+async function impFileChosen(file) {
+  if (!file) return;
+  toast('جارٍ قراءة الملف...');
   try {
-    const j = await callApi({ action: 'readSource', sheetId, tab });
-    imp = { headers: j.headers, rows: j.rows, tabs: j.tabs, sheetId, tab, map: {}, defShk: db.shiakhat[0] || '', result: null };
-    IMP_FIELDS.forEach(([k, , syns]) => {
-      const i = guessCol(imp.headers, syns);
-      if (i >= 0) imp.map[k] = i;
-    });
-    if (!imp.rows.length) return toast('الشيت فاضي', false);
+    await loadXlsx();
+    let wb;
+    if (/\.csv$/i.test(file.name)) {
+      wb = XLSX.read(await file.text(), { type: 'string' });
+    } else {
+      wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    }
+    imp = { ...imp, fileName: file.name, wb, sheetNames: wb.SheetNames, sheet: wb.SheetNames[0], map: {}, headers: [], rows: [], result: null };
+    if (wb.SheetNames.length === 1) return takeSheet(wb.SheetNames[0]);
     renderImport();
   } catch (e) {
-    toast('تعذرت قراءة الشيت: ' + (e.message === 'forbidden' ? 'الحساب ده مش أدمن' : e.message), false);
+    toast('تعذرت قراءة الملف - تأكد من الملف، ولو أول مرة تأكد من الإنترنت', false);
   }
+}
+
+function takeSheet(name) {
+  const ws = imp.wb.Sheets[name];
+  const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '', blankrows: false });
+  if (!aoa.length) return toast('التبويب ده فاضي', false);
+  const headers = (aoa[0] || []).map(v => String(v).trim());
+  imp.sheet = name;
+  imp.headers = headers;
+  imp.rows = aoa.slice(1);
+  imp.map = {};
+  IMP_FIELDS.forEach(([k, , syns]) => {
+    const i = guessCol(headers, syns);
+    if (i >= 0) imp.map[k] = i;
+  });
+  renderImport();
 }
 
 function prepareImport() {
@@ -1590,7 +1620,7 @@ const actions = {
   export: exportExcel,
   backup: openBackup,
   import: openImport,
-  impRead,
+  impTake: () => takeSheet($('#impSheet')?.value || imp.sheet),
   impPreview,
   impBack: () => { imp.rows = []; renderImport(); },
   impRun,
@@ -1638,6 +1668,7 @@ document.addEventListener('input', e => {
 
 document.addEventListener('change', async e => {
   const t = e.target;
+  if (t.id === 'impFile') { const f = t.files[0]; t.value = ''; impFileChosen(f); return; }
   if (t.id === 'fMonth') { filters.month = t.value; renderMembersOnly(); return; }
   if (t.id === 'fYear') { filters.year = t.value; renderMembersOnly(); return; }
   if (t.id === 'fileImport') {
