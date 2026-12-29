@@ -79,13 +79,15 @@ const PERM_FOR_VIEW = { home: 'members.view', docs: 'db.docs', users: 'db.users'
 /* ==================================================================
    🧩 الحالة
    ================================================================== */
-let db = { members: [], users: [], shiakhat: DEFAULT_SHIAKHAT, logs: [], pending: [], hashes: {} };
+let db = { members: [], users: [], shiakhat: DEFAULT_SHIAKHAT, logs: [], pending: [], hashes: {}, auditQ: [], lastSync: 0 };
 let session = null;
 let view = { type: 'home' };
 let filters = { q: '', shk: '', month: '', year: '' };
 let editingId = null;
 let draft = {};
 let draftDocsLoaded = true;
+let draftDocsDirty = false;   // في صور اتغيرت في الفورم الحالي
+let syncBusy = false;
 let memberDocs = {};     // صور الأعضاء (في الذاكرة فقط، بتتحمل عند الحاجة)
 let docsIndex = null;    // كل المستندات لشيت المستندات (في الذاكرة)
 
@@ -354,15 +356,24 @@ async function syncPending() {
   return rest.length === 0;
 }
 
+// الوقت بيتخزن كرقم (بدون تشفير) عشان التحميل التفاضلي يشتغل
+const TS_RE = /^\d{10,15}$/;
+function fmtTs(v) {
+  return TS_RE.test(String(v || '')) ? new Date(Number(v)).toLocaleString('ar-EG') : String(v || '');
+}
+
 async function encodeMember(m) {
-  const vals = await Promise.all(FIELDS.map(f => encText(m[f])));
+  const vals = await Promise.all(FIELDS.map(f => f === 'updatedAt' ? Promise.resolve(Number(m.updatedAt) || Date.now()) : encText(m[f])));
   const row = { id: m.id };
   FIELDS.forEach((f, i) => { row[f] = vals[i]; });
   return row;
 }
 
 async function decodeMember(r) {
-  const vals = await Promise.all(FIELDS.map(f => safeDec(r[f])));
+  const vals = await Promise.all(FIELDS.map(f => {
+    if (f === 'updatedAt' && TS_RE.test(String(r[f] ?? ''))) return Promise.resolve(Number(r[f]));
+    return safeDec(r[f]);
+  }));
   const m = { id: String(r.id) };
   FIELDS.forEach((f, i) => { m[f] = vals[i]; });
   return m;
@@ -406,18 +417,9 @@ function parsePerms(s) {
 }
 
 // الأعضاء والمستخدمين والإعدادات والسجل (من غير الصور)
-async function loadRemote() {
-  const j = await getJson('?action=all');
-  const members = await Promise.all((j.members || []).map(decodeMember));
-  const users = (j.users || []).map(u => ({
-    username: String(u.username),
-    hash: '',
-    role: String(u.role || 'user'),
-    name: String(u.name || ''),
-    active: String(u.active).toUpperCase() !== 'FALSE',
-    perms: parsePerms(u.perms)
-  }));
-  const shiakhat = (j.settings || []).map(String).filter(Boolean);
+async function loadRemote(since) {
+  const j = await getJson('?action=sync&since=' + (since || 0));
+  const changed = await Promise.all((j.members || []).map(decodeMember));
   const logs = await Promise.all((j.audit || []).map(async r => ({
     id: String(r.id),
     at: await safeDec(r.at),
@@ -426,12 +428,7 @@ async function loadRemote() {
     action: await safeDec(r.action),
     detail: await safeDec(r.detail)
   })));
-  return {
-    members,
-    users,
-    shiakhat: shiakhat.length ? shiakhat : DEFAULT_SHIAKHAT,
-    logs: logs.reverse().slice(0, LOG_LIMIT)
-  };
+  return { j, changed, logs: logs.reverse() };   // الأحدث الأول
 }
 
 // تجميع المستندات المقسمة لكل عضو
@@ -494,45 +491,90 @@ async function loadCache() {
   db.users = db.users || [];
   db.logs = db.logs || [];
   db.hashes = db.hashes || {};
+  db.auditQ = db.auditQ || [];
+  db.lastSync = db.lastSync || 0;
   setSync('محلي');
 }
 
 // مزامنة مع الشيت في الخلفية (مش بتوقف الواجهة)
+// مزامنة مع الشيت في الخلفية: بتجيب الأعضاء اللي اتغيروا بس
 async function syncRemote() {
-  const local = db;
+  if (syncBusy) return;
+  syncBusy = true;
   try {
-    const fresh = await loadRemote();
-    const pend = local.pending;
-    const localById = Object.fromEntries(local.members.map(m => [m.id, m]));
-    const delIds = new Set(pend.filter(p => p.op === 'delete').map(p => p.id));
-    const saveIds = new Set(pend.filter(p => p.op === 'save').map(p => p.id));
+    const since = db.lastSync || 0;
+    const { j, changed, logs } = await loadRemote(since);
+    const incremental = !!since && Array.isArray(j.ids);
+    const delIds = new Set(db.pending.filter(p => p.op === 'delete').map(p => p.id));
+    const saveIds = new Set(db.pending.filter(p => p.op === 'save').map(p => p.id));
+    const localById = Object.fromEntries(db.members.map(m => [m.id, m]));
+    const changedById = Object.fromEntries(changed.map(m => [m.id, m]));
 
-    // الأعضاء اللي لسه مستنيين يتحفظوا بيفضلوا موجودين
-    let members = fresh.members
-      .filter(m => !delIds.has(m.id))
-      .map(m => (saveIds.has(m.id) && localById[m.id]) ? localById[m.id] : m);
+    let members;
+    if (!incremental) {
+      members = changed.filter(m => !delIds.has(m.id));
+    } else {
+      const alive = new Set(j.ids);
+      members = db.members.filter(m => alive.has(m.id) && !delIds.has(m.id))
+        .map(m => changedById[m.id] || m);
+      const have = new Set(members.map(m => m.id));
+      changed.forEach(c => { if (!have.has(c.id) && !delIds.has(c.id)) members.push(c); });
+    }
+    // أي تعديل لسه ما اتبعتش للشيت بيفضل هو الأساس
+    members = members.map(m => (saveIds.has(m.id) && localById[m.id]) ? localById[m.id] : m);
     for (const id of saveIds) {
       if (localById[id] && !members.some(m => m.id === id)) members.push(localById[id]);
     }
 
-    db = { ...fresh, members, pending: pend, hashes: local.hashes || {} };
-    if (pend.some(p => p.op === 'users')) db.users = local.users;
-    if (pend.some(p => p.op === 'settings')) db.shiakhat = local.shiakhat;
+    const users = (j.users || []).map(u => ({
+      username: String(u.username),
+      hash: '',
+      role: String(u.role || 'user'),
+      name: String(u.name || ''),
+      active: String(u.active).toUpperCase() !== 'FALSE',
+      perms: parsePerms(u.perms)
+    }));
+    const shiakhat = (j.settings || []).map(String).filter(Boolean);
+    const unsent = new Set(db.auditQ.map(e => e.id));
+    const localUnsent = db.logs.filter(e => unsent.has(e.id));
+    const serverLogs = logs.filter(e => !unsent.has(e.id));
+
+    db = {
+      ...db,
+      members,
+      users: db.pending.some(p => p.op === 'users') ? db.users : users,
+      shiakhat: db.pending.some(p => p.op === 'settings') ? db.shiakhat : (shiakhat.length ? shiakhat : DEFAULT_SHIAKHAT),
+      logs: [...localUnsent, ...serverLogs].slice(0, LOG_LIMIT),
+      lastSync: Number(j.serverTime) || Date.now()
+    };
     await persistLocal();
     setSync('متصل');
     await syncPending();
+    await flushAudit();
     if (session) {
       refreshSession();
       if (session) refreshViews();
     }
   } catch (e) {
     setSync('بدون اتصال');
+  } finally {
+    syncBusy = false;
   }
 }
 
 /* ==================================================================
    📜 سجل المراقبة
    ================================================================== */
+let persistTimer = null, auditTimer = null;
+function persistSoon() {
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(persistLocal, 400);
+}
+function scheduleAudit(delay = 1500) {
+  clearTimeout(auditTimer);
+  auditTimer = setTimeout(flushAudit, delay);
+}
+
 async function log(action, detail = '') {
   const entry = {
     id: uid(),
@@ -544,10 +586,29 @@ async function log(action, detail = '') {
   };
   db.logs.unshift(entry);
   db.logs = db.logs.slice(0, LOG_LIMIT);
-  await persistLocal();
-  const row = { id: entry.id };
-  for (const k of ['at', 'user', 'role', 'action', 'detail']) row[k] = await encText(entry[k]);
-  remote({ action: 'appendAudit', row });
+  db.auditQ = db.auditQ.concat(entry).slice(-2000);
+  persistSoon();
+  scheduleAudit();
+}
+
+async function flushAudit() {
+  if (!db.auditQ.length || !session) return;
+  const batch = db.auditQ.slice(0, 200);
+  const rows = [];
+  for (const e of batch) {
+    const row = { id: e.id };
+    for (const k of ['at', 'user', 'role', 'action', 'detail']) row[k] = await encText(e[k]);
+    rows.push(row);
+  }
+  const ok = await remote({ action: 'appendAuditBatch', rows });
+  if (ok) {
+    const sent = new Set(batch.map(e => e.id));
+    db.auditQ = db.auditQ.filter(e => !sent.has(e.id));
+    await persistLocal();
+    if (db.auditQ.length) scheduleAudit();
+  } else {
+    scheduleAudit(15000);   // نعيد المحاولة بعد شوية
+  }
 }
 
 /* ==================================================================
@@ -605,7 +666,7 @@ function enterApp() {
 }
 
 async function logout() {
-  if (session) await log('تسجيل خروج');
+  if (session) { await log('تسجيل خروج'); await flushAudit(); }
   session = null;
   view = { type: 'home' };
   filters = { q: '', shk: '', month: '', year: '' };
@@ -927,6 +988,7 @@ async function openForm(id) {
 
   editingId = id || null;
   draftDocsLoaded = true;
+  draftDocsDirty = false;
   draft = emptyDocs();
   if (id) {
     try {
@@ -1012,35 +1074,43 @@ async function saveMember(e) {
   const err = validate(data, editingId);
   if (err) return toast(err, false);
 
-  const now = new Date().toISOString();
   const old = editingId ? db.members.find(x => x.id === editingId) : null;
   const rec = {
-    ...(old || { id: uid(), createdAt: now, createdBy: session.username }),
+    ...(old || { id: uid(), createdAt: new Date().toISOString(), createdBy: session.username }),
     ...data,
-    updatedAt: now,
+    updatedAt: Date.now(),
     updatedBy: session.username
   };
-
   const i = db.members.findIndex(x => x.id === rec.id);
   if (i >= 0) db.members[i] = rec; else db.members.push(rec);
 
+  // الصور بتتبعت بس لو اتغيرت
   const docs = { photo: draft.photo || '', idFront: draft.idFront || '', idBack: draft.idBack || '', partyCard: draft.partyCard || '' };
-  const sendDocs = draftDocsLoaded;
-  if (sendDocs) memberDocs[rec.id] = docs;
+  const withDocs = draftDocsLoaded && draftDocsDirty;
+  if (withDocs) memberDocs[rec.id] = docs;
 
-  await persistLocal();
-  const ok = await saveMemberRemote(rec);
-  let okDocs = true;
-  if (ok && sendDocs) okDocs = await saveDocsRemote(rec.id, docs);
-
-  if (ok) unqueue(rec.id, 'save'); else queue('save', rec.id);
-  if (!ok || !okDocs) { if (sendDocs) queue('docs', rec.id); }
-  else unqueue(rec.id, 'docs');
-
-  await log(i >= 0 ? 'تعديل بيانات عضو' : 'إضافة عضو', rec.name + ' - ' + rec.membershipNo);
+  queue('save', rec.id);
+  if (withDocs) queue('docs', rec.id);
+  persistSoon();
+  log(i >= 0 ? 'تعديل بيانات عضو' : 'إضافة عضو', rec.name + ' - ' + rec.membershipNo);
   closeModal();
   renderAll();
-  toast(ok ? 'تم الحفظ في الشيت ✓' : 'تم الحفظ محلياً - هيتزامن تلقائياً', ok);
+  toast('تم الحفظ ✓ - جارٍ المزامنة مع الشيت');
+
+  const ok = await pushMember(rec, withDocs ? docs : null);
+  toast(ok ? 'تمت المزامنة مع الشيت ✓' : 'هيتزامن تلقائياً لما النت يرجع', ok);
+}
+
+// إرسال عضو (+ صوره لو اتغيرت) في طلب واحد
+async function pushMember(rec, docs) {
+  const payload = { action: 'saveMember', id: rec.id, sheet: rec.shiakha || 'غير محدد', row: await encodeMember(rec) };
+  if (docs) payload.docs = await encodeDocs(rec.id, docs);
+  const ok = await remote(payload);
+  if (ok) {
+    unqueue(rec.id, 'save');
+    if (docs) unqueue(rec.id, 'docs');
+  }
+  return ok;
 }
 
 async function openCard(id) {
@@ -1294,7 +1364,7 @@ function exportExcel() {
   const c = v => `<Cell><Data ss:Type="String">${esc(v)}</Data></Cell>`;
   const rows = [
     `<Row ss:StyleID="h">${cols.map(k => c(headerOf(k))).join('')}</Row>`,
-    ...list.map(m => `<Row>${cols.map(k => c(m[k])).join('')}</Row>`)
+    ...list.map(m => `<Row>${cols.map(k => c(k === 'updatedAt' ? fmtTs(m[k]) : m[k])).join('')}</Row>`)
   ];
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <?mso-application progid="Excel.Sheet"?>
@@ -1584,19 +1654,23 @@ async function impRun() {
   if (!list.length) return;
   if (!confirm(`هيتم إضافة ${list.length} عضو جديد (المكرر مش هيتكرر). متابعة؟`)) return;
   const out = $('#impResult');
+  const CH = 100;
   let failed = 0;
-  for (let i = 0; i < list.length; i++) {
-    const rec = list[i];
-    db.members.push(rec);
-    const ok = await saveMemberRemote(rec);
-    if (!ok) { queue('save', rec.id); failed++; }
-    if ((i + 1) % 10 === 0 || i === list.length - 1) {
-      out.innerHTML = `<div class="imp-prog">⏳ ${i + 1} من ${list.length}${failed ? ` · ${failed} هيتزامنوا لاحقاً` : ''}</div>`;
-      await persistLocal();
-    }
+  for (let i = 0; i < list.length; i += CH) {
+    const part = list.slice(i, i + CH);
+    const items = await Promise.all(part.map(async rec => ({
+      id: rec.id,
+      sheet: rec.shiakha || 'غير محدد',
+      row: await encodeMember({ ...rec, updatedAt: Date.now() })
+    })));
+    const ok = await remote({ action: 'importMembers', items });
+    part.forEach(rec => db.members.push(rec));
+    if (!ok) { failed += part.length; part.forEach(rec => queue('save', rec.id)); }
+    out.innerHTML = `<div class="imp-prog">⏳ ${Math.min(i + CH, list.length)} من ${list.length}${failed ? ` · ${failed} هيتزامنوا لاحقاً` : ''}</div>`;
+    await persistLocal();
   }
   await persistLocal();
-  await log('استيراد أعضاء من شيت خارجي', `${list.length - failed} تمت، ${failed} معلقة، ${imp.result.dup} مكرر اتخطى`);
+  await log('استيراد أعضاء من ملف', `${list.length - failed} تمت، ${failed} معلقة، ${imp.result.dup} مكرر اتخطى`);
   imp = null;
   closeModal();
   renderAll();
@@ -1704,6 +1778,7 @@ document.addEventListener('change', async e => {
     try {
       const k = t.dataset.up;
       draft[k] = await compressImage(f);
+      draftDocsDirty = true;
       $('#pv-' + k).innerHTML = `<img src="${draft[k]}" alt="">`;
     } catch (err) {
       toast('تعذر قراءة الصورة', false);
@@ -1740,8 +1815,8 @@ document.addEventListener('keydown', e => {
 
 window.addEventListener('scroll', saveNavDebounced, { passive: true });
 window.addEventListener('beforeunload', saveNav);
-window.addEventListener('online', () => { if (db.pending.length) syncPending().then(() => refreshViews()); });
-setInterval(() => { if (session && db.pending.length) syncPending().then(() => refreshViews()); }, 60000);
+window.addEventListener('online', () => { syncRemote().then(() => refreshViews()); });
+setInterval(() => { if (session) syncRemote().then(() => refreshViews()); }, 45000);
 
 /* ==================================================================
    🚀 التشغيل: الكاش أولاً (سريع)، والشيت في الخلفية
